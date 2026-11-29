@@ -17,6 +17,7 @@ Keys:  space pause | left/right seek 10s | n / p next / previous
 import argparse
 import array
 import base64
+import functools
 import hashlib
 import http.server
 import json
@@ -202,7 +203,8 @@ def read_event(timeout):
 
 KEYMAP = {"q": "q", "Q": "q", "й": "q", " ": " ", "n": "n", "N": "n", "т": "n",
           "p": "p", "P": "p", "з": "p", "+": "+", "=": "+", "-": "-", "_": "-",
-          "s": "s", "S": "s", "ы": "s", "f": "f", "F": "f", "а": "f"}
+          "s": "s", "S": "s", "ы": "s", "f": "f", "F": "f", "а": "f",
+          "r": "r", "R": "r", "к": "r"}
 
 
 def read_key(timeout):
@@ -261,22 +263,90 @@ def center(text, width):
     return " " * left + text
 
 
-WAVE_CHARS = "▁▂▃▄▅▆▇█"
 GREY, DIM, DARK, WHITE = CSI + "38;5;250m", CSI + "38;5;245m", CSI + "38;5;239m", CSI + "1;38;5;255m"
+SOFT_WHITE = (232, 232, 232)
+DIM_RGB = (62, 62, 62)
+BRAILLE_BITS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
 
 
-def seek_bar(frac, width, wave=None):
-    """A thin line, or the song's waveform; played part white, the rest grey."""
-    frac = max(0.0, min(1.0, frac))
-    width = max(4, width)
-    done = min(width, int(width * frac + 0.5))
-    if wave:
-        chars = "".join(WAVE_CHARS[min(7, int(wave[min(len(wave) - 1, i * len(wave) // width)] * 7.99))]
-                        for i in range(width))
-        return f"{CSI}38;5;255m{chars[:done]}{DARK}{chars[done:]}{CSI}0m"
-    if done >= width:
-        return f"{CSI}38;5;255m{'━' * (width - 1)}●{CSI}0m"
-    return f"{CSI}38;5;255m{'━' * done}●{DARK}{'─' * (width - done - 1)}{CSI}0m"
+def rgb(c):
+    return f"{CSI}38;2;{c[0]};{c[1]};{c[2]}m"
+
+
+def mix(c1, c2, t):
+    return tuple(int(a + (b - a) * t) for a, b in zip(c1, c2))
+
+
+def accent_from(pixels):
+    """The most colourful tone of a cover, made bright enough to read on black."""
+    if not pixels:
+        return SOFT_WHITE
+    scored = []
+    for i in range(0, len(pixels) - 2, 3 * 3):
+        r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
+        hi, lo = max(r, g, b), min(r, g, b)
+        scored.append(((hi - lo) / hi * hi if hi else 0, r, g, b))
+    scored.sort(reverse=True)
+    top = scored[:max(1, len(scored) // 12)]
+    if top[0][0] < 45:                      # black-and-white cover: stay white
+        return SOFT_WHITE
+    r, g, b = (sum(t[k] for t in top) / len(top) for k in (1, 2, 3))
+    k = 235 / (max(r, g, b) or 1)
+    return tuple(min(255, int(v * k)) for v in (r, g, b))
+
+
+def smooth_sample(levels, f):
+    """Value of `levels` at position f (0..1), blended softly between neighbours."""
+    if not levels:
+        return 0.0
+    pos = max(0.0, min(1.0, f)) * (len(levels) - 1)
+    i = int(pos)
+    a, b = levels[i], levels[min(i + 1, len(levels) - 1)]
+    t = (1 - math.cos((pos - i) * math.pi)) / 2
+    return a + (b - a) * t
+
+
+def braille_wave(width, height, amp, color_of):
+    """A mirrored, filled wave drawn with braille dots (2x4 dots in every cell).
+    amp(x) gives 0..1 for each dot column x; color_of(cell_x, cell_row) gives a colour code."""
+    dots_h = height * 4
+    mid = (dots_h - 1) / 2
+    cells = [[0] * width for _ in range(height)]
+    for x in range(width * 2):
+        half = max(0.0, min(1.0, amp(x))) * dots_h / 2
+        lo, hi = int(mid - half + 0.5), int(mid + half + 0.5)
+        if hi <= lo:
+            lo, hi = int(mid), int(mid) + 1
+        cx, bit = x // 2, x % 2
+        for y in range(max(0, lo), min(dots_h - 1, hi) + 1):
+            cells[y // 4][cx] |= BRAILLE_BITS[y % 4][bit]
+    lines = []
+    for r in range(height):
+        parts, last = [], None
+        for c in range(width):
+            v = cells[r][c]
+            if v:
+                col = color_of(c, r)
+                if col != last:
+                    parts.append(col)
+                    last = col
+                parts.append(chr(0x2800 + v))
+            else:
+                parts.append(" ")
+        lines.append("".join(parts) + CSI + "0m")
+    return lines
+
+
+@functools.lru_cache(maxsize=16)
+def pseudo_wave(seed, n):
+    """A pretty, made-up waveform for things we cannot analyse (Spotify)."""
+    rnd = random.Random(str(seed))
+    raw = [rnd.random() for _ in range(n + 6)]
+    out = []
+    for i in range(n):
+        v = sum(raw[i:i + 6]) / 6
+        out.append(max(0.15, min(1.0, (v - 0.3) * 2.2)) * (0.55 + 0.45 * math.sin(i / n * math.pi)))
+    return out
 
 
 def time_row(t, duration, width):
@@ -302,11 +372,30 @@ def waveform(path, n):
         chunk = samples[i * step:(i + 1) * step]
         peaks.append(max(max(chunk), -min(chunk)))
     top = max(peaks) or 1
-    return [max(0.05, (p / top) ** 0.7) for p in peaks]
+    return [max(0.08, (p / top) ** 0.8) for p in peaks]
+
+
+def draw_seek(row, x0, width, frac, wave, accent, live=False):
+    """Two-row braille waveform: the played part in the accent colour, a white playhead."""
+    frac = max(0.0, min(1.0, frac))
+    head = min(width - 1, int(frac * width))
+
+    def amp(x):
+        if live:
+            return 0.12
+        v = smooth_sample(wave, x / (2 * width - 1)) if wave else 0.18
+        return 0.1 + 0.9 * v
+
+    def color(c, r):
+        if c == head and not live:
+            return rgb((255, 255, 255))
+        return rgb(accent) if c < head else rgb(DIM_RGB)
+    for i, line in enumerate(braille_wave(width, 2, amp, color)):
+        sys.stdout.write(f"{CSI}{row + i};1H{CSI}2K{CSI}{row + i};{x0}H{line}")
 
 
 class Buttons:
-    """A row of buttons drawn only with symbols. Taps hit the nearest button (3 rows tall)."""
+    """A row of buttons drawn only with symbols. Taps hit the nearest button."""
 
     def __init__(self, items, gap=3):
         self.items = items          # [(label or function returning label, key)]
@@ -314,8 +403,9 @@ class Buttons:
         self.spans = []
         self.row = -10
 
-    def draw(self, row, cols, active=None):
+    def draw(self, row, cols, active=(), dim=()):
         self.row = row
+        active = {active} if isinstance(active, str) else set(active)
         labels = [label() if callable(label) else label for label, _ in self.items]
         n = len(labels)
         total = sum(disp_width(t) for t in labels)
@@ -324,7 +414,7 @@ class Buttons:
         self.spans = []
         out = [f"{CSI}{row};1H{CSI}0m{CSI}2K"]
         for (_, key), text in zip(self.items, labels):
-            style = WHITE if key == active else GREY
+            style = WHITE if key in active else DARK if key in dim else GREY
             out.append(f"{CSI}{row};{x}H{style}{text}{CSI}0m")
             self.spans.append((x, x + disp_width(text) - 1, key))
             x += disp_width(text) + gap
@@ -349,6 +439,142 @@ def tap_to_key(ev, *button_rows, default=" "):
                 return key
         return default
     return ev
+
+
+class NowPlayingView:
+    """The shared minimal 'now playing' screen used by songs, radio and Spotify:
+
+        ‹            сейчас играет            2/9
+              ┌──────── cover ────────┐
+              │      (pixel art)      │
+              └───────────────────────┘
+                       title
+                       artist
+        ⣀⣠⣤⣶⣿ live wave in the cover's colour ⣿⣶⣤⣠⣀
+        ⣿⣿⣿⣿⣿⣿⣿⣿⣿│⣀⣀⣠⣤⣀⣀⣀  waveform = seek bar (tap!)
+          0:58                              2:13
+              ⟲     |◀     ❚❚     ▶|     ⤮
+              −   ━━━━━━━━━━────────   +
+                    далее · next song
+    """
+
+    VOL_W = 18
+
+    def __init__(self, opts, label, controls):
+        self.opts, self.label = opts, label
+        self.controls = Buttons(controls, gap=4)
+        self.accent = SOFT_WHITE
+        self.art = None
+        self.side = 0
+
+    def plan(self, want_art):
+        cols, rows = term_size()
+        if self.opts.width:
+            cols = min(cols, self.opts.width)
+        self.cols, self.rows = cols, rows
+        side = 0
+        if want_art:
+            side = min(cols - 4, (rows - 20) * 2)
+            side -= side % 2
+            if side < 10:
+                side = 0
+        self.side = side
+        y = 3 + (side // 2 + 1 if side else 0)
+        self.title_y = y
+        self.viz_y = y + 3
+        self.viz_h = 3 if side else max(3, rows - self.viz_y - 10)
+        self.seek_y = self.viz_y + self.viz_h + 1
+        self.time_y = self.seek_y + 2
+        self.ctrl_y = self.time_y + 2
+        self.vol_y = self.ctrl_y + 2
+        self.next_y = min(rows, self.vol_y + 1)
+        self.bar_x, self.bar_w = 3, max(8, cols - 4)
+        return side
+
+    def set_art(self, pixels):
+        self.art = pixels
+        self.accent = accent_from(pixels)
+
+    def draw_static(self, right=""):
+        cols = self.cols
+        sys.stdout.write(CSI + "2J")
+        mid = center(self.label, cols - 2)
+        line = (" ‹" + mid[2:])[:cols - 1 - disp_width(right)]
+        line += " " * max(0, cols - 1 - disp_width(line) - disp_width(right)) + right
+        put(1, line, DIM)
+        if self.side:
+            left = (cols - self.side) // 2 + 1
+            if self.art:
+                draw_rgb(self.art, self.side, self.side, top=3, left=left, mode=self.opts.mode)
+            else:            # cover not here (yet): a quiet placeholder of the same size
+                for r in range(self.side // 2):
+                    edge = r in (0, self.side // 2 - 1)
+                    text = ("·" * self.side) if edge else ("·" + " " * (self.side - 2) + "·")
+                    put(3 + r, f"{CSI}{3 + r};{left}H{DARK}{text}")
+                put(3 + self.side // 4, f"{CSI}{3 + self.side // 4};{left + self.side // 2}H{DIM}♪")
+
+    def draw_text(self, title, sub):
+        put(self.title_y, center(title or "", self.cols - 1), WHITE)
+        put(self.title_y + 1, center(sub or "", self.cols - 1), DIM)
+
+    def draw_viz(self, levels, alive=True):
+        """The live wave: mirrored, smooth, in the cover's colour, softly breathing."""
+        w, h = self.cols - 2, self.viz_h
+        phase = time.monotonic() * 2.2
+
+        def amp(x):
+            f = x / (2 * w - 1)
+            v = smooth_sample(levels, f)
+            breath = 0.035 * (1 + math.sin(phase + f * 9)) if alive else 0
+            edge = math.sin(f * math.pi) ** 0.6          # quieter at both ends
+            return (0.03 + 0.92 * v + breath) * edge
+
+        def color(c, r):
+            d = abs(r - (h - 1) / 2) / max(1, h / 2)      # brighter in the middle
+            return rgb(mix(self.accent, DIM_RGB, min(0.85, d * 0.9)))
+        for i, line in enumerate(braille_wave(w, h, amp, color)):
+            sys.stdout.write(f"{CSI}{self.viz_y + i};1H{CSI}2K{CSI}{self.viz_y + i};2H{line}")
+
+    def draw_seek(self, played, duration, wave):
+        frac = played / duration if duration else 0
+        draw_seek(self.seek_y, self.bar_x, self.bar_w, frac, wave, self.accent)
+        put(self.time_y, time_row(played, duration, self.cols))
+
+    def draw_live(self, elapsed, paused):
+        draw_seek(self.seek_y, self.bar_x, self.bar_w, 1.0, None, self.accent, live=True)
+        plain = f"{'❚❚ пауза' if paused else '● в эфире'}  ·  {fmt_time(elapsed)}"
+        dot = GREY + "❚❚" if paused else rgb(self.accent) + "●"
+        pad = " " * max(0, (self.cols - 1 - disp_width(plain)) // 2)
+        put(self.time_y, f"{pad}{dot}{GREY}{plain[2 if paused else 1:]}")
+
+    def draw_controls(self, active=(), dim=()):
+        self.controls.draw(self.ctrl_y, self.cols, active=active, dim=dim)
+
+    def draw_volume(self, volume, top=100):
+        filled = int(round(self.VOL_W * max(0, min(1, volume / top))))
+        bar = f"{rgb(self.accent)}{'━' * filled}{rgb(DIM_RGB)}{'─' * (self.VOL_W - filled)}"
+        total = self.VOL_W + 8
+        self.vol_x0 = max(1, (self.cols - total) // 2 + 1) + 4
+        put(self.vol_y, f"{CSI}{self.vol_y};{self.vol_x0 - 4}H{GREY}−   {bar}   {GREY}+")
+
+    def draw_footer(self, text, flash=False):
+        put(self.next_y, center(text or "", self.cols - 1), GREY if flash else DARK)
+
+    def hit(self, x, y):
+        """What a tap means: 'q', ('seek', f), ('vol', f) or a button key."""
+        if y <= 2 and x <= 8:
+            return "q"
+        if self.seek_y - 1 <= y <= self.seek_y + 2:
+            return ("seek", max(0.0, min(1.0, (x - self.bar_x) / max(1, self.bar_w - 1))))
+        if y in (self.vol_y, self.vol_y + 1) and hasattr(self, "vol_x0"):
+            if x < self.vol_x0 - 1:
+                return "-"
+            if x > self.vol_x0 + self.VOL_W:
+                return "+"
+            return ("vol", max(0.0, min(1.0, (x - self.vol_x0) / max(1, self.VOL_W - 1))))
+        if y in (self.ctrl_y - 1, self.ctrl_y, self.ctrl_y + 1):
+            return self.controls.hit(x, self.ctrl_y)
+        return None
 
 
 # ---------- small pictures for lists (album covers, video frames, radio logos)
@@ -440,7 +666,9 @@ def load_image(w, h, path=None, data=None, seek=None):
         cmd += ["-i", path, "-map", "0:v:0"]
     else:
         cmd += ["-i", "-"]
-    cmd += ["-frames:v", "1", "-vf", f"scale={w}:{h}:flags=area",
+    cmd += ["-frames:v", "1", "-vf",
+            f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},"
+            f"unsharp=3:3:0.6",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     try:
         res = subprocess.run(cmd, input=data, capture_output=True, timeout=15,
@@ -516,6 +744,10 @@ class AudioOut:
         if self._ipc("set_property", "pause", paused) is None and hasattr(signal, "SIGSTOP"):
             self.proc.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)
 
+    def set_volume(self, volume):
+        self.volume = max(0, min(100, volume))
+        self._ipc("set_property", "volume", self.volume)
+
     def change_volume(self, delta):
         self.volume = max(0, min(130, self.volume + delta))
         self._ipc("set_property", "volume", self.volume)
@@ -575,8 +807,9 @@ def probe(path):
 # ====================================================================== video
 
 class VideoPlayer:
-    def __init__(self, path, info, opts, audio, header):
-        self.path, self.info, self.opts, self.audio, self.header = path, info, opts, audio, header
+    def __init__(self, path, info, opts, audio, ctx):
+        self.path, self.info, self.opts, self.audio = path, info, opts, audio
+        self.header = (ctx.get("index", "") + "  ") if ctx.get("index") else ""
         self.mode = opts.mode
         self.fps = info["fps"]
         self.duration = info["duration"]
@@ -585,7 +818,7 @@ class VideoPlayer:
         if opts.width:
             cols = min(cols, opts.width)
         vw, vh = info["width"], info["height"]
-        scale = min(cols / vw, max(2, rows - 7) * 2 / vh)
+        scale = min(cols / vw, max(2, rows - 8) * 2 / vh)
         self.w = max(2, int(vw * scale))
         self.h = max(2, int(vh * scale))
         if self.mode == "ascii":
@@ -603,7 +836,7 @@ class VideoPlayer:
             threading.Thread(target=self._load_wave, daemon=True).start()
 
     def _load_wave(self):
-        self.wave = waveform(self.path, self.bar_w)
+        self.wave = waveform(self.path, self.bar_w * 2)
 
     def start(self, t):
         self.stop()
@@ -654,10 +887,9 @@ class VideoPlayer:
 
     def status(self, t):
         cols, rows = self.cols, self.rows
-        put(rows - 5, center(self.header + self.info["title"], cols - 1), WHITE)
+        put(rows - 6, center(self.header + self.info["title"], cols - 1), WHITE)
         frac = t / self.duration if self.duration else 0
-        sys.stdout.write(f"{CSI}{rows - 4};1H{CSI}2K{CSI}{rows - 4};{self.bar_x}H" +
-                         seek_bar(frac, self.bar_w, self.wave))
+        draw_seek(rows - 5, self.bar_x, self.bar_w, frac, self.wave, SOFT_WHITE)
         put(rows - 3, time_row(t, self.duration, cols))
         self.buttons.draw(rows - 1, cols, active=" ")
         sys.stdout.flush()
@@ -675,7 +907,7 @@ class VideoPlayer:
             while True:
                 ev = read_key(0.1 if self.paused else 0)
                 now = self.position + self.frame_index * frame_time
-                if isinstance(ev, tuple) and ev[0] == "tap" and abs(ev[2] - (self.rows - 4)) <= 1 \
+                if isinstance(ev, tuple) and ev[0] == "tap" and self.rows - 6 <= ev[2] <= self.rows - 3 \
                         and self.duration:
                     self.seek_from_tap(ev[1])        # tap on the bar = jump there
                     continue
@@ -771,16 +1003,18 @@ def draw_bars(levels, top, height, cols, mode):
     sys.stdout.write("".join(out))
 
 
+REPEAT_NAMES = {"off": "повтор выключен", "all": "повтор: весь список", "one": "повтор: эта песня"}
+
+
 class MusicPlayer:
-    """'Now playing' screen for a song file or a radio stream:
-    big pixel cover, title, equalizer, waveform you can tap to seek, symbol buttons."""
+    """'Now playing' for a song file or a radio stream."""
     RATE = 8000
     FPS = 20
     WINDOW = 256
 
-    def __init__(self, src, opts, audio, header, title, subtitle="",
+    def __init__(self, src, opts, audio, ctx, title, subtitle="",
                  duration=0.0, live=False, cover=False, station=None):
-        self.src, self.opts, self.audio, self.header = src, opts, audio, header
+        self.src, self.opts, self.audio, self.ctx = src, opts, audio, ctx
         self.title, self.subtitle, self.duration, self.live = title, subtitle, duration, live
         self.station = station
         self.art_src = src if cover else (station or {}).get("favicon") or None
@@ -793,13 +1027,13 @@ class MusicPlayer:
         self.wave = None
         play = (lambda: " ▶ " if self.paused else "❚❚", " ")
         if live:
-            self.buttons = Buttons([("|◀", "p"), play, ("▶|", "n")], gap=4)
+            controls = [("|◀", "p"), play, ("▶|", "n")]
+            if station:
+                controls.append((lambda: "★" if is_favorite(self.station) else "☆", "f"))
         else:
-            self.buttons = Buttons([("|◀", "p"), ("◀◀", "left"), play, ("▶▶", "right"), ("▶|", "n")])
-        extra = [("−", "-"), (lambda: f"громкость {self.audio.volume}%", "noop"), ("+", "+")]
-        if station:
-            extra.append((lambda: "★" if is_favorite(self.station) else "☆", "f"))
-        self.extra = Buttons(extra, gap=2)
+            controls = [(lambda: "⟲¹" if ctx.get("repeat") == "one" else "⟲", "r"),
+                        ("|◀", "p"), play, ("▶|", "n"), ("⤮", "s")]
+        self.view = NowPlayingView(opts, "радио" if live else "сейчас играет", controls)
 
     def start(self, t=0.0):
         self.stop()
@@ -823,80 +1057,54 @@ class MusicPlayer:
         self.audio.stop()
 
     def _load_wave(self):
-        self.wave = waveform(self.src, self.bar_w)
+        self.wave = waveform(self.src, self.view.bar_w * 2)
 
     def layout(self):
-        cols, rows = term_size()
-        if self.opts.width:
-            cols = min(cols, self.opts.width)
-        self.cols, self.rows = cols, rows
-        self.bar_x, self.bar_w = 3, max(4, cols - 4)
-        free = rows - 14                      # rows left for the cover + equalizer
-        self.art = None
-        if self.art_src and free >= 10:
-            side = min(cols - 4, (free - 4) * 2)
-            side -= side % 2
-            if side >= 8:
-                if self.art_src.startswith(("http://", "https://")):
+        side = self.view.plan(bool(self.art_src))
+        pixels = None
+        if side:
+            if self.art_src.startswith(("http://", "https://")):
+                deadline = time.monotonic() + 4            # radio logo: wait a moment for it
+                pixels = get_thumb(self.art_src, side, side)
+                while pixels is None and time.monotonic() < deadline:
+                    time.sleep(0.1)
                     pixels = get_thumb(self.art_src, side, side)
-                    if pixels is None:            # not downloaded yet: wait a moment
-                        deadline = time.monotonic() + 4
-                        while pixels is None and time.monotonic() < deadline:
-                            time.sleep(0.1)
-                            pixels = get_thumb(self.art_src, side, side)
-                else:
-                    pixels = load_image(side, side, path=self.art_src)
-                if pixels:
-                    self.art = (pixels, side, (cols - side) // 2 + 1)
-        y = 3
-        if self.art:
-            y += self.art[1] // 2 + 1
-            self.eq_h = 3
-        else:
-            self.eq_h = max(3, free)
-        self.title_y = y
-        self.eq_top = y + 3
-        y = self.eq_top + self.eq_h + 1
-        self.wave_y, self.time_y = y, y + 1
-        self.btn_y = y + 3
-        self.extra_y = min(rows, y + 5)
-        self.spectrum = Spectrum(max(8, min(32, cols // 2)), self.RATE)
-        sys.stdout.write(CSI + "2J")
-        right = self.header.strip() or ("радио" if self.live else "")
-        put(1, f" ‹ назад{' ' * max(1, cols - 10 - disp_width(right))}{right}", DIM)
-        if self.art:
-            draw_rgb(self.art[0], self.art[1], self.art[1], top=3, left=self.art[2], mode=self.opts.mode)
+            else:
+                pixels = load_image(side, side, path=self.art_src)
+            if not pixels:
+                self.view.plan(False)
+        self.view.set_art(pixels or None)
+        self.view.draw_static(self.ctx.get("index", ""))
+        self.spectrum = Spectrum(28, self.RATE)
         if not self.live and self.duration and self.wave is None:
             threading.Thread(target=self._load_wave, daemon=True).start()
 
+    def played(self):
+        return self.position + self.frames / self.FPS
+
     def draw(self, levels):
+        v = self.view
         if self.live and time.monotonic() - self.last_title > 2:
             self.last_title = time.monotonic()
             live_title = self.audio.media_title()
             if live_title and live_title != self.src:
                 self.now_playing = live_title
-        cols = self.cols
-        put(self.title_y, center(self.title, cols - 1), WHITE)
-        put(self.title_y + 1, center(self.now_playing or self.subtitle, cols - 1), DIM)
-        draw_bars(levels, self.eq_top, self.eq_h, cols, self.opts.mode)
+        v.draw_text(self.title, self.now_playing or self.subtitle)
+        v.draw_viz(levels, alive=not self.paused)
         if self.live:
-            elapsed = fmt_time(time.monotonic() - self.clock_start)
-            state = "❚❚ пауза" if self.paused else "● в эфире"
-            put(self.wave_y, center(f"{state}  ·  {elapsed}", cols - 1), GREY)
+            v.draw_live(time.monotonic() - self.clock_start, self.paused)
+            v.draw_controls(active=" ")
         else:
-            t = self.position + self.frames / self.FPS
-            frac = t / self.duration if self.duration else 0
-            sys.stdout.write(f"{CSI}{self.wave_y};1H{CSI}2K{CSI}{self.wave_y};{self.bar_x}H" +
-                             seek_bar(frac, self.bar_w, self.wave))
-            put(self.time_y, time_row(t, self.duration, cols))
+            v.draw_seek(self.played(), self.duration, self.wave)
+            on = {k for k, flag in (("r", self.ctx.get("repeat", "off") != "off"),
+                                    ("s", self.ctx.get("shuffle"))) if flag}
+            v.draw_controls(active=on | {" "}, dim={"r", "s"} - on)
+        v.draw_volume(self.audio.volume)
         if time.monotonic() < self.flash[1]:
-            put(self.time_y if self.live else self.time_y + 1, center(self.flash[0], cols - 1), GREY)
-        elif self.live:
-            put(self.time_y, "")
+            v.draw_footer(self.flash[0], flash=True)
         else:
-            put(self.time_y + 1, "")
-        self.buttons.draw(self.btn_y, cols, active=" ")
-        self.extra.draw(self.extra_y, cols)
+            nxt = self.ctx.get("next")
+            v.draw_footer(f"далее · {nxt}" if nxt else "")
         sys.stdout.flush()
 
     def feed(self, chunk):
@@ -904,6 +1112,48 @@ class MusicPlayer:
         samples = [int.from_bytes(chunk[i * 2:i * 2 + 2], "little", signed=True) / 32768.0
                    for i in range(n)]
         self.window = (self.window + samples)[-self.WINDOW:]
+
+    def say(self, text):
+        self.flash = (text, time.monotonic() + 2)
+
+    def handle(self, key):
+        """Returns 'quit'/'next'/'prev' to leave, True if the sound restarted, else None."""
+        if isinstance(key, tuple) and key[0] == "seek":
+            if not self.live and self.duration:
+                self.start(key[1] * self.duration)
+                return True
+            return None
+        if isinstance(key, tuple) and key[0] == "vol":
+            self.audio.set_volume(int(key[1] * 100))
+            return None
+        if key in ("q", "n", "p"):
+            return {"q": "quit", "n": "next", "p": "prev"}[key]
+        if key == "f" and self.station:
+            self.say("★ в избранном" if toggle_favorite(self.station) else "убрано из избранного")
+        elif key == "r" and not self.live:
+            order = ["off", "all", "one"]
+            self.ctx["repeat"] = order[(order.index(self.ctx.get("repeat", "off")) + 1) % 3]
+            self.say(REPEAT_NAMES[self.ctx["repeat"]])
+        elif key == "s" and not self.live:
+            self.ctx["shuffle"] = not self.ctx.get("shuffle")
+            self.say("вперемешку" if self.ctx["shuffle"] else "по порядку")
+        elif key == " ":
+            self.paused = not self.paused
+            if self.paused:
+                self.audio.set_pause(True)
+                self.pause_started = time.monotonic()
+            elif self.live:     # live radio: reconnect instead of lagging behind
+                self.start(0.0)
+                return True
+            else:
+                self.audio.set_pause(False)
+                self.clock_start += time.monotonic() - self.pause_started
+        elif key in ("+", "up", "-", "down"):
+            self.audio.change_volume(10 if key in ("+", "up") else -10)
+        elif key in ("left", "right") and not self.live and self.duration:
+            self.start(self.played() + (-10 if key == "left" else 10))
+            return True
+        return None
 
     def run(self):
         """Returns 'end', 'next', 'prev' or 'quit'."""
@@ -915,35 +1165,11 @@ class MusicPlayer:
             while True:
                 ev = read_key(0)
                 if isinstance(ev, tuple) and ev[0] == "tap":
-                    x, y = ev[1], ev[2]
-                    if y <= 2 and x <= 12:
-                        return "quit"                 # "‹ назад" in the corner
-                    if not self.live and self.duration and abs(y - self.wave_y) <= 1:
-                        frac = (x - self.bar_x) / max(1, self.bar_w - 1)
-                        self.start(max(0.0, min(1.0, frac)) * self.duration)   # tap to seek
-                        continue
-                key = tap_to_key(ev, self.buttons, self.extra)
-                if key in ("q", "n", "p"):
-                    return {"q": "quit", "n": "next", "p": "prev"}[key]
-                if key == "f" and self.station:
-                    added = toggle_favorite(self.station)
-                    self.flash = ("★ добавлено в избранное" if added else "убрано из избранного",
-                                  time.monotonic() + 2)
-                if key == " ":
-                    self.paused = not self.paused
-                    if self.paused:
-                        self.audio.set_pause(True)
-                        self.pause_started = time.monotonic()
-                    elif self.live:     # live radio: reconnect instead of lagging behind
-                        self.start(0.0)
-                    else:
-                        self.audio.set_pause(False)
-                        self.clock_start += time.monotonic() - self.pause_started
-                if key in ("+", "up", "-", "down"):
-                    self.audio.change_volume(10 if key in ("+", "up") else -10)
-                if key in ("left", "right") and not self.live and self.duration:
-                    t = self.position + self.frames / self.FPS
-                    self.start(t + (-10 if key == "left" else 10))
+                    ev = self.view.hit(ev[1], ev[2]) or " "
+                result = self.handle(ev)
+                if isinstance(result, str):
+                    return result
+                if result:
                     continue
                 if self.paused:
                     self.draw(self.spectrum.fall())
@@ -968,7 +1194,7 @@ class MusicPlayer:
                     wait_with_keys(frame_time)
                     continue
 
-                # song file: decode in step with the clock so bars match the sound
+                # song file: decode in step with the clock so the wave matches the sound
                 target = int((time.monotonic() - self.clock_start) / frame_time)
                 while self.frames < target - 1:
                     if len(self.viz.stdout.read(frame_bytes)) < frame_bytes:
@@ -1001,35 +1227,67 @@ def collect_files(path, shuffle):
     return files
 
 
-def play_list(items, opts, make_player, start=0):
-    """Play items in order; n/p move around, q quits."""
+def play_list(items, opts, make_player, start=0, name=None):
+    """Play items; n/p move around, q quits. Handles repeat (off/all/one) and shuffle,
+    which the player screen can switch through the shared `ctx` dictionary."""
     audio = AudioOut(not opts.no_audio)
-    i = start
-    direction = 1
+    name = name or (lambda it: os.path.splitext(os.path.basename(str(it)))[0])
+    n = len(items)
+    order = list(range(n))
+    pos = max(0, min(start, n - 1))
+    ctx = {"repeat": "off", "shuffle": False}
+    shuffled = False
     errors = 0
+    direction = 1
     with fullscreen():
         try:
-            while 0 <= i < len(items):
-                header = f"[{i + 1}/{len(items)}] " if len(items) > 1 else ""
+            while 0 <= pos < n:
+                if ctx["shuffle"] != shuffled:          # the shuffle button was pressed
+                    current = order[pos]
+                    if ctx["shuffle"]:
+                        rest = [j for j in range(n) if j != current]
+                        random.shuffle(rest)
+                        order, pos = [current] + rest, 0
+                    else:
+                        order, pos = list(range(n)), current
+                    shuffled = ctx["shuffle"]
+                i = order[pos]
+                if pos + 1 < n:
+                    ctx["next"] = name(items[order[pos + 1]])
+                else:
+                    ctx["next"] = name(items[order[0]]) if ctx["repeat"] == "all" and n > 1 else ""
+                ctx["index"] = f"{pos + 1}/{n}" if n > 1 else ""
                 try:
-                    player = make_player(items[i], audio, header)
+                    player = make_player(items[i], audio, ctx)
                     errors = 0
                 except Exception as e:   # broken file: show it and skip
                     errors += 1
                     sys.stdout.write(CSI + "2J")
-                    put(1, fit(f"Пропускаю {items[i] if isinstance(items[i], str) else ''}: {e}",
-                               term_size()[0]))
+                    put(2, " " + fit(f"пропускаю {name(items[i])}: {e}", term_size()[0] - 2), DIM)
                     sys.stdout.flush()
                     time.sleep(1)
-                    if errors >= len(items):
+                    if errors >= n:
                         break
-                    i += direction
+                    pos += direction
                     continue
                 action = player.run()
                 if action == "quit":
                     break
+                if ctx["shuffle"] != shuffled:
+                    continue_from = order[pos]
+                    if ctx["shuffle"]:
+                        rest = [j for j in range(n) if j != continue_from]
+                        random.shuffle(rest)
+                        order, pos = [continue_from] + rest, 0
+                    else:
+                        order, pos = list(range(n)), continue_from
+                    shuffled = ctx["shuffle"]
+                if action == "end" and ctx["repeat"] == "one":
+                    continue
                 direction = -1 if action == "prev" else 1
-                i = max(0, i - 1) if action == "prev" else i + 1
+                pos = max(0, pos - 1) if action == "prev" else pos + 1
+                if pos >= n and ctx["repeat"] == "all":
+                    pos = 0
         except KeyboardInterrupt:
             pass
         finally:
@@ -1037,14 +1295,14 @@ def play_list(items, opts, make_player, start=0):
 
 
 def make_file_player(opts):
-    def make(path, audio, header):
+    def make(path, audio, ctx):
         info = probe(path)
         if info["has_video"]:
-            return VideoPlayer(path, info, opts, audio, header)
+            return VideoPlayer(path, info, opts, audio, ctx)
         if not info["has_audio"]:
             raise ValueError("нет ни видео, ни звука")
         sub = " — ".join(x for x in (info["artist"], info["album"]) if x)
-        return MusicPlayer(path, opts, audio, header, info["title"], sub,
+        return MusicPlayer(path, opts, audio, ctx, info["title"], sub,
                            duration=info["duration"], cover=info["has_cover"])
     return make
 
@@ -1116,11 +1374,11 @@ def toggle_favorite(station):
 
 
 def play_stations(stations, opts, start=0):
-    def make(station, audio, header):
-        return MusicPlayer(station["url_resolved"], opts, audio, header,
-                           (station.get("name") or "Радио").strip(), station_info(station),
+    def make(station, audio, ctx):
+        return MusicPlayer(station["url_resolved"], opts, audio, ctx,
+                           (station.get("name") or "радио").strip(), station_info(station),
                            live=True, station=station)
-    play_list(stations, opts, make, start)
+    play_list(stations, opts, make, start, name=lambda s: (s.get("name") or "").strip())
 
 
 def run_radio(opts):
@@ -1288,37 +1546,50 @@ class Spotify:
         return 401, None
 
 
+def image_from_bytes(data, w, h):
+    """Decode downloaded picture bytes via a temporary file (works on every ffmpeg build)."""
+    fd, name = tempfile.mkstemp(suffix=".img")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return load_image(w, h, path=name)
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
 class SpotifyRemote:
-    """'Now playing' remote for the Spotify app: pixel cover, track, seek bar, symbol buttons."""
+    """'Now playing' remote for the Spotify app, in the same style as the music player."""
 
     def __init__(self, sp, opts):
         self.sp, self.opts = sp, opts
         self.state = None            # last /me/player answer
         self.state_time = 0.0
         self.message = "подключаюсь к spotify…"
-        self.art = None
-        self.art_for = None
-        self.art_side = 0
-        self.need_clear = True
-        self.buttons = Buttons([("⤮", "s"), ("|◀", "p"),
-                                (lambda: "❚❚" if (self.state or {}).get("is_playing") else " ▶ ", " "),
-                                ("▶|", "n"), ("✕", "q")], gap=4)
-        self.extra = Buttons([("−", "-"), (self._volume_label, "noop"), ("+", "+")], gap=2)
-        self.commands = queue.Queue()
         self.lock = threading.Lock()
+        self.commands = queue.Queue()
         self.refresh_soon = threading.Event()
         self.running = True
+        self.waiting_change = None   # track id we are leaving (after next/previous)
+        self.burst_until = 0.0
+        self.art_for = None
+        self.art_wanted = threading.Event()
+        self.art_ready = False
+        self.next_name = ""
+        self.spectrum_levels = [0.0] * 28
+        play = (lambda: "❚❚" if (self.state or {}).get("is_playing") else " ▶ ", " ")
+        self.view = NowPlayingView(opts, "spotify", [
+            (lambda: "⟲¹" if (self.state or {}).get("repeat_state") == "track" else "⟲", "r"),
+            ("|◀", "p"), play, ("▶|", "n"), ("⤮", "s")])
 
-    def _volume_label(self):
-        vol = ((self.state or {}).get("device") or {}).get("volume_percent")
-        return f"громкость {vol}%" if vol is not None else "громкость"
-
+    # ---------- talking to Spotify (background threads, the screen never waits)
     def worker(self):
-        """Background thread: talks to Spotify so the screen never freezes."""
         next_poll = 0.0
         while self.running:
             try:
-                cmd = self.commands.get(timeout=0.1)
+                cmd = self.commands.get(timeout=0.05)
             except queue.Empty:
                 cmd = None
             try:
@@ -1326,26 +1597,72 @@ class SpotifyRemote:
                     code, body = self.sp.api(*cmd)
                     with self.lock:
                         self.handle_error(code, body)
-                    next_poll = time.monotonic() + 0.4
+                    next_poll = time.monotonic() + 0.25
                 if self.refresh_soon.is_set() or time.monotonic() >= next_poll:
                     self.refresh_soon.clear()
                     code, body = self.sp.api("GET", "/me/player", {"additional_types": "episode"})
                     with self.lock:
                         if code == 200 and body:
-                            self.state, self.state_time = body, time.monotonic()
-                            if not cmd:
-                                self.message = ""
+                            new_id = (body.get("item") or {}).get("id")
+                            if self.waiting_change and new_id == self.waiting_change \
+                                    and time.monotonic() < self.burst_until:
+                                pass       # Spotify has not switched yet: keep the old screen
+                            else:
+                                self.waiting_change = None
+                                self.state, self.state_time = body, time.monotonic()
+                                if not cmd:
+                                    self.message = ""
                         elif code == 204:
                             self.state = None
-                            self.message = "ничего не играет. открой spotify и включи любую песню."
+                            self.message = "ничего не играет. открой spotify и включи песню."
                         else:
                             self.handle_error(code, body)
-                    next_poll = time.monotonic() + (10 if code == 429 else 1.5)
-                    self.update_art()
+                    fast = self.waiting_change and time.monotonic() < self.burst_until
+                    next_poll = time.monotonic() + (10 if code == 429 else 0.3 if fast else 1.2)
+                    item_id = ((self.state or {}).get("item") or {}).get("id")
+                    if item_id != self.art_for:
+                        self.art_wanted.set()
             except Exception as e:      # no internet etc.: keep trying
                 with self.lock:
                     self.message = f"нет связи со spotify: {e}"
                 next_poll = time.monotonic() + 3
+
+    def art_worker(self):
+        """Downloads the cover (and the next song name) whenever the song changes."""
+        while self.running:
+            if not self.art_wanted.wait(0.5):
+                continue
+            self.art_wanted.clear()
+            with self.lock:
+                item = (self.state or {}).get("item") or {}
+                side = self.view.side
+            item_id = item.get("id")
+            if item_id == self.art_for:
+                continue
+            images = (item.get("album") or {}).get("images") or item.get("images") or []
+            art = None
+            if images and side:
+                url = (images[0] if side > 64 or len(images) < 2 else images[1])["url"]
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        art = image_from_bytes(r.read(), side, side)
+                except Exception:
+                    art = None
+            nxt = ""
+            try:
+                code, body = self.sp.api("GET", "/me/player/queue")
+                if code == 200 and body and body.get("queue"):
+                    first = body["queue"][0]
+                    who = ", ".join(a["name"] for a in first.get("artists", []))
+                    nxt = first.get("name", "") + (f" — {who}" if who else "")
+            except Exception:
+                pass
+            with self.lock:
+                self.art_for = item_id
+                self.view.set_art(art)
+                self.next_name = nxt
+                self.art_ready = True
 
     def handle_error(self, code, body):
         if code < 300:
@@ -1357,13 +1674,11 @@ class SpotifyRemote:
         if code == 404 or reason == "NO_ACTIVE_DEVICE":
             self.message = "нет активного устройства: открой spotify и включи песню."
         elif "registered" in text or "not approved" in text:
-            self.message = ("аккаунт не добавлен в приложение: dashboard → termplay → "
-                            "user management → добавь свой email.")
+            self.message = "аккаунт не добавлен: dashboard → termplay → user management → свой email."
         elif "owner" in text and "premium" in text:
-            self.message = ("spotify пока не видит premium у создателя приложения. "
-                            "это может обновляться несколько часов.")
+            self.message = "spotify пока не видит premium у создателя приложения (бывает до пары часов)."
         elif reason == "PREMIUM_REQUIRED":
-            self.message = "spotify говорит: для этого нужен premium на аккаунте, где играет музыка."
+            self.message = "spotify говорит: нужен premium на аккаунте, где играет музыка."
         elif code == 403:
             self.message = f"spotify запретил действие: {reason or 'без объяснения'}"
         elif code == 429:
@@ -1371,39 +1686,8 @@ class SpotifyRemote:
         else:
             self.message = f"ошибка spotify {code} {reason}"
 
-    def update_art(self):
-        item = (self.state or {}).get("item") or {}
-        images = (item.get("album") or {}).get("images") or item.get("images") or []
-        key = (item.get("id"), self.art_side)
-        if key == self.art_for:
-            return
-        self.art_for = key
-        art = None
-        if images and self.art_side >= 8:
-            # images go from biggest to smallest; the 300px one is plenty
-            url = (images[1] if len(images) > 1 else images[0])["url"]
-            try:
-                with urllib.request.urlopen(url, timeout=10) as r:
-                    art = load_image(self.art_side, self.art_side, data=r.read())
-            except Exception:
-                art = None
-        with self.lock:
-            self.art = art
-            self.need_clear = True
-
-    def layout(self):
-        cols, rows = term_size()
-        if self.opts.width:
-            cols = min(cols, self.opts.width)
-        self.cols, self.rows = cols, rows
-        side = min(cols - 4, max(0, (rows - 16) * 2))
-        self.art_side = side - side % 2
-        self.bar_x, self.bar_w = 3, max(4, cols - 4)
-        with self.lock:
-            self.need_clear = True
-
+    # ---------- screen
     def progress(self):
-        """(seconds played, song length) right now, guessing between server updates."""
         st = self.state or {}
         item = st.get("item") or {}
         duration = (item.get("duration_ms") or 0) / 1000
@@ -1412,53 +1696,68 @@ class SpotifyRemote:
             played += time.monotonic() - self.state_time
         return min(played, duration), duration
 
-    def draw(self):
+    def layout(self):
         with self.lock:
-            st, art, msg = self.state, self.art, self.message
-            clear, self.need_clear = self.need_clear, False
+            self.view.plan(True)
+            self.art_for = None          # size changed: fetch the cover again
+            self.art_ready = True
+        self.art_wanted.set()
+
+    def fake_levels(self, playing):
+        """Spotify does not share its sound, so the wave dances to a gentle made-up beat."""
+        t = time.monotonic()
+        target = [0.0] * 28
+        if playing:
+            beat = 0.55 + 0.45 * abs(math.sin(t * 3.4))
+            for i in range(28):
+                target[i] = beat * (0.35 + 0.3 * math.sin(t * 2.1 + i * 0.55)
+                                    + 0.25 * math.sin(t * 5.3 + i * 1.7)) * (1 - i / 40)
+        self.spectrum_levels = [a * 0.6 + max(0, b) * 0.4 for a, b in zip(self.spectrum_levels, target)]
+        return self.spectrum_levels
+
+    def draw(self):
+        v = self.view
+        with self.lock:
+            st, msg = self.state, self.message
+            redraw_static, self.art_ready = self.art_ready, False
             played, duration = self.progress()
-        cols, rows = self.cols, self.rows
-        top = 3 + (self.art_side // 2 + 1 if art else 0)
-        self.wave_y = top + 4
-        if clear:
-            sys.stdout.write(CSI + "2J")
-            put(1, f" ‹ назад{' ' * max(1, cols - 17)}spotify", DIM)
-            if art:
-                draw_rgb(art, self.art_side, self.art_side, top=3,
-                         left=(cols - self.art_side) // 2 + 1, mode=self.opts.mode)
-        if st and st.get("item"):
-            item = st["item"]
+            nxt = self.next_name
+        if redraw_static:
+            v.draw_static()
+        item = (st or {}).get("item") or {}
+        playing = bool((st or {}).get("is_playing"))
+        if item:
             artists = ", ".join(a["name"] for a in item.get("artists", [])) or \
                 (item.get("show") or {}).get("name", "")
-            album = (item.get("album") or {}).get("name", "")
-            put(top, center(item.get("name", ""), cols - 1), WHITE)
-            put(top + 1, center(artists, cols - 1), GREY)
-            put(top + 2, center(album, cols - 1), DARK)
-            frac = played / duration if duration else 0
-            sys.stdout.write(f"{CSI}{self.wave_y};1H{CSI}2K{CSI}{self.wave_y};{self.bar_x}H" +
-                             seek_bar(frac, self.bar_w))
-            put(self.wave_y + 1, time_row(played, duration, cols))
-            if st.get("is_playing") and duration and played >= duration:
-                self.refresh_soon.set()            # song ended: ask what's next
+            v.draw_text(item.get("name", ""), artists)
         else:
-            for r in range(top, top + 3):
-                put(r, "")
-            put(top, center("spotify", cols - 1), WHITE)
-        shuffle_on = (st or {}).get("shuffle_state")
-        self.buttons.items[0] = ("⤮" + ("•" if shuffle_on else ""), "s")
-        self.buttons.draw(self.wave_y + 3, cols, active=" ")
-        self.extra.draw(self.wave_y + 5, cols)
-        put(rows, center(msg, cols - 1) if msg else "", DIM)
+            v.draw_text("spotify", "")
+        v.draw_viz(self.fake_levels(playing), alive=playing)
+        v.draw_seek(played, duration, pseudo_wave(item.get("id"), v.bar_w * 2) if item else None)
+        on = set()
+        if (st or {}).get("repeat_state", "off") != "off":
+            on.add("r")
+        if (st or {}).get("shuffle_state"):
+            on.add("s")
+        v.draw_controls(active=on | {" "}, dim={"r", "s"} - on)
+        vol = ((st or {}).get("device") or {}).get("volume_percent")
+        v.draw_volume(vol if vol is not None else 0)
+        if msg:
+            v.draw_footer(msg, flash=True)
+        else:
+            v.draw_footer(f"далее · {nxt}" if nxt else "")
+        if playing and duration and played >= duration:
+            self.refresh_soon.set()               # song ended: ask what's next
         sys.stdout.flush()
 
-    def volume(self, delta):
+    # ---------- actions
+    def set_volume(self, vol):
         with self.lock:
             dev = (self.state or {}).get("device") or {}
-            vol = dev.get("volume_percent")
-            if vol is None:
+            if dev.get("volume_percent") is None:
                 self.message = "это устройство не даёт менять громкость отсюда."
                 return
-            vol = max(0, min(100, vol + delta))
+            vol = max(0, min(100, int(vol)))
             dev["volume_percent"] = vol
         self.commands.put(("PUT", "/me/player/volume", {"volume_percent": vol}))
 
@@ -1472,32 +1771,38 @@ class SpotifyRemote:
             self.state_time = time.monotonic()
         self.commands.put(("PUT", "/me/player/seek", {"position_ms": ms}))
 
+    def skip(self, forward):
+        with self.lock:
+            item = (self.state or {}).get("item") or {}
+            self.waiting_change = item.get("id")
+            self.burst_until = time.monotonic() + 5    # ask Spotify often until it switches
+            if self.state:
+                self.state["progress_ms"] = 0
+                self.state_time = time.monotonic()
+            self.message = "▶| переключаю…" if forward else "|◀ переключаю…"
+        self.commands.put(("POST", "/me/player/next" if forward else "/me/player/previous"))
+
     def run(self):
-        self.layout()
-        self.wave_y = 7
         threading.Thread(target=self.worker, daemon=True).start()
-        last_size = term_size()
+        threading.Thread(target=self.art_worker, daemon=True).start()
+        last_size = None
         with fullscreen():
             try:
                 while True:
                     if term_size() != last_size:
                         last_size = term_size()
                         self.layout()
-                        self.art_for = None
-                        self.refresh_soon.set()
                     self.draw()
-                    ev = read_key(0.25)
+                    ev = read_key(0.08)
                     if isinstance(ev, tuple) and ev[0] == "tap":
-                        x, y = ev[1], ev[2]
-                        if y <= 2 and x <= 12:
-                            break                                   # "‹ назад"
-                        if abs(y - self.wave_y) <= 1:
-                            self.seek((x - self.bar_x) / max(1, self.bar_w - 1))   # tap to seek
-                            continue
-                    key = tap_to_key(ev, self.buttons, self.extra, default=None)
-                    if key == "q":
+                        ev = self.view.hit(ev[1], ev[2])
+                    if isinstance(ev, tuple) and ev[0] == "seek":
+                        self.seek(ev[1])
+                    elif isinstance(ev, tuple) and ev[0] == "vol":
+                        self.set_volume(ev[1] * 100)
+                    elif ev == "q":
                         break
-                    if key == " ":
+                    elif ev == " ":
                         with self.lock:
                             playing = bool((self.state or {}).get("is_playing"))
                             if self.state:          # instant feedback on screen
@@ -1507,21 +1812,31 @@ class SpotifyRemote:
                                 self.state_time = now
                                 self.state["is_playing"] = not playing
                         self.commands.put(("PUT", "/me/player/pause" if playing else "/me/player/play"))
-                    elif key == "n":
-                        self.commands.put(("POST", "/me/player/next"))
-                    elif key == "p":
-                        self.commands.put(("POST", "/me/player/previous"))
-                    elif key in ("left", "right"):
+                    elif ev == "n":
+                        self.skip(True)
+                    elif ev == "p":
+                        self.skip(False)
+                    elif ev in ("left", "right"):
                         played, duration = self.progress()
                         if duration:
-                            self.seek((played + (-10 if key == "left" else 10)) / duration)
-                    elif key in ("+", "up"):
-                        self.volume(10)
-                    elif key in ("-", "down"):
-                        self.volume(-10)
-                    elif key == "s":
+                            self.seek((played + (-10 if ev == "left" else 10)) / duration)
+                    elif ev in ("+", "up", "-", "down"):
+                        vol = ((self.state or {}).get("device") or {}).get("volume_percent") or 0
+                        self.set_volume(vol + (10 if ev in ("+", "up") else -10))
+                    elif ev == "s":
                         shuffle = not (self.state or {}).get("shuffle_state")
+                        with self.lock:
+                            if self.state:
+                                self.state["shuffle_state"] = shuffle
                         self.commands.put(("PUT", "/me/player/shuffle", {"state": str(shuffle).lower()}))
+                    elif ev == "r":
+                        states = ["off", "context", "track"]
+                        cur = (self.state or {}).get("repeat_state", "off")
+                        new = states[(states.index(cur) + 1) % 3 if cur in states else 0]
+                        with self.lock:
+                            if self.state:
+                                self.state["repeat_state"] = new
+                        self.commands.put(("PUT", "/me/player/repeat", {"state": new}))
             except KeyboardInterrupt:
                 pass
             finally:
@@ -1547,41 +1862,7 @@ def run_spotify(opts):
 
 MENU_BUTTONS = [("‹ назад", "esc"), ("▲", "up"), ("▼", "down"), ("ok ›", "enter")]
 
-# tiny pixel font for the logo (3x5, M is 5 wide)
-_FONT = {
-    "T": ["###", ".#.", ".#.", ".#.", ".#."], "E": ["###", "#..", "##.", "#..", "###"],
-    "R": ["##.", "#.#", "##.", "#.#", "#.#"], "M": ["#...#", "##.##", "#.#.#", "#...#", "#...#"],
-    "P": ["##.", "#.#", "##.", "#..", "#.."], "L": ["#..", "#..", "#..", "#..", "###"],
-    "A": [".#.", "#.#", "###", "#.#", "#.#"], "Y": ["#.#", "#.#", ".#.", ".#.", ".#."],
-}
-_GRADIENT = [255, 255, 254, 253, 252, 251, 250, 249, 248, 247]
-
-
-def draw_logo(word, top, cols):
-    """Big title made of half blocks, white fading to grey. Returns rows used."""
-    columns = []
-    for i, ch in enumerate(word):
-        glyph = _FONT[ch]
-        for x in range(len(glyph[0])):
-            columns.append([row[x] == "#" for row in glyph] + [False])
-        if i < len(word) - 1:
-            columns.append([False] * 6)
-    width = len(columns)
-    if cols < width + 2:
-        put(top, center(word.lower(), cols - 1), WHITE)
-        return 1
-    left = (cols - width) // 2 + 1
-    for r in range(3):
-        line = [f"{CSI}{top + r};1H{CSI}2K{CSI}{top + r};{left}H"]
-        for x, col in enumerate(columns):
-            a, b = col[r * 2], col[r * 2 + 1]
-            ch = "█" if a and b else "▀" if a else "▄" if b else " "
-            line.append(f"{CSI}38;5;{_GRADIENT[x * len(_GRADIENT) // width]}m{ch}")
-        sys.stdout.write("".join(line) + CSI + "0m")
-    return 3
-
-
-THUMB_W, THUMB_H = 4, 4        # 4 cells wide x 2 rows tall = a little square picture
+THUMB_W, THUMB_H = 6, 6        # 6 cells wide x 3 rows tall = a little square picture
 
 
 def menu(title, items, selected=0, subtitle="", logo=False):
@@ -1605,8 +1886,8 @@ def menu(title, items, selected=0, subtitle="", logo=False):
             thumbs_ready.clear()
             dirty = True
         cols, rows = size
-        item_h = 2 if rows >= 20 else 1          # two lines per item: easier to tap
-        show_logo = logo and rows >= 26
+        item_h = (3 if has_pics else 2) if rows >= 20 else 1     # tall items: easy to tap
+        show_logo = logo and rows >= 22
         list_top = 9 if show_logo else 5
         visible = max(1, (rows - list_top - 3) // item_h)
         if selected < offset:
@@ -1619,15 +1900,14 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                 clear = False
                 sys.stdout.write(CSI + "2J")
             if show_logo:
-                draw_logo("TERMPLAY", 2, cols)
-                put(6, center(subtitle, cols - 1), DIM)
-                put(7, center("─" * min(30, cols - 4), cols - 1), DARK)
+                put(2, center("t e r m p l a y", cols - 1), WHITE)
+                put(3, center(subtitle, cols - 1), DIM)
             else:
                 put(1, " " + fit(title, cols - 2), WHITE)
                 put(2, " " + fit(subtitle, cols - 2), DIM)
                 put(3, " " + "─" * (cols - 2), DARK)
             hit_rows = {}
-            text_x = 3 + (THUMB_W + 2 if has_pics and item_h == 2 else 0)
+            text_x = 3 + (THUMB_W + 2 if has_pics and item_h == 3 else 0)
             width = cols - text_x
             for n in range(visible):
                 idx = offset + n
@@ -1642,14 +1922,17 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                 mark = f"{WHITE}›" if chosen else " "
                 put(row, f"{CSI}{row};{text_x}H" + (WHITE if chosen else GREY) + fit(label, width))
                 sys.stdout.write(f"{CSI}{row};1H{mark}{CSI}0m")
-                if item_h == 2:
+                if item_h >= 2:
                     put(row + 1, f"{CSI}{row + 1};{text_x}H" + (GREY if chosen else DARK) + fit(hint or "", width))
+                    if item_h == 3:
+                        put(row + 2, "")
                     if has_pics and pic:
                         img = get_thumb(pic, THUMB_W, THUMB_H)
                         if img:
                             draw_rgb(img, THUMB_W, THUMB_H, top=row, left=3, mode=IMAGE["mode"])
                         else:
-                            sys.stdout.write(f"{CSI}{row};3H{DARK}┌──┐{CSI}{row + 1};3H└──┘{CSI}0m")
+                            sys.stdout.write(f"{CSI}{row};3H{DARK}· ·· ·{CSI}{row + 1};3H{DIM}  ♪   "
+                                             f"{CSI}{row + 2};3H{DARK}· ·· ·{CSI}0m")
                 for r in range(row, row + item_h):
                     hit_rows[r] = idx
             put(list_top - 1, f"{CSI}{list_top - 1};{cols - 2}H{DIM}▲" if offset > 0 else "")
@@ -1657,7 +1940,21 @@ def menu(title, items, selected=0, subtitle="", logo=False):
             buttons.draw(rows, cols)
             sys.stdout.flush()
 
-        ev = read_event(0.3)
+        if show_logo:      # the living wave under the title
+            w = cols - 4
+            t = time.monotonic()
+
+            def amp(x, w=w, t=t):
+                f = x / (2 * w - 1)
+                return (0.25 + 0.35 * math.sin(t * 1.8 + f * 11) * math.sin(t * 0.7 + f * 4)
+                        + 0.2 * math.sin(t * 3.1 + f * 23)) * math.sin(f * math.pi) ** 0.8
+
+            def color(c, r, w=w, t=t):
+                return rgb(mix((255, 255, 255), DIM_RGB, 0.25 + 0.6 * abs(math.sin(c / w * math.pi + t))))
+            for i, line in enumerate(braille_wave(w, 2, amp, color)):
+                sys.stdout.write(f"{CSI}{5 + i};1H{CSI}2K{CSI}{5 + i};3H{line}")
+            sys.stdout.flush()
+        ev = read_event(0.09 if show_logo else 0.3)
         if ev is None:
             continue
         if isinstance(ev, tuple) and ev[0] == "tap":
