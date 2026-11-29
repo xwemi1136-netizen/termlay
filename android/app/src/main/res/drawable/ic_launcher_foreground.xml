@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the icon: a white play triangle with a little wave under it -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M44,36 L72,52 L44,68 Z" />
+    <path
+        android:strokeColor="#FF8C8C8C"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M34,78 Q40,72 46,78 T58,78 T70,78" />
+</vector>
