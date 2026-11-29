@@ -4,13 +4,14 @@
 Works in Termux, Linux and macOS terminals. Needs Python 3 and ffmpeg.
 Sound is played through mpv (best) or ffplay.
 
+    python termplay.py                      open the menu (touch or arrow keys)
     python termplay.py video.mp4            play one video or song
     python termplay.py ~/storage/music      play every song/video in a folder
     python termplay.py --radio rock         search internet radio by genre
     python termplay.py --spotify            remote control for the Spotify app
 
 Keys:  space pause | left/right seek 10s | n / p next / previous
-       + / - volume | s shuffle (Spotify) | q quit
+       + / - volume | f favourite station | s shuffle (Spotify) | q quit
 """
 
 import argparse
@@ -22,6 +23,7 @@ import math
 import os
 import queue
 import random
+import re
 import secrets
 import select
 import shutil
@@ -47,9 +49,29 @@ CSI = "\x1b["
 DEVNULL = subprocess.DEVNULL
 ASCII_RAMP = " .:-=+*#%@"
 BAR_CHARS = " ▁▂▃▄▅▆▇█"
-MEDIA_EXT = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".3gp", ".flv",
-             ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma"}
-USER_AGENT = "termplay/2.0"
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".3gp", ".flv"}
+AUDIO_EXT = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma"}
+MEDIA_EXT = VIDEO_EXT | AUDIO_EXT
+USER_AGENT = "termplay/3.0"
+CONFIG_DIR = os.path.expanduser("~/.config/termplay")
+
+
+# ====================================================================== settings
+
+def load_json(name, default):
+    try:
+        with open(os.path.join(CONFIG_DIR, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(name, data):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    path = os.path.join(CONFIG_DIR, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
 
 
 # ====================================================================== terminal
@@ -59,55 +81,144 @@ def term_size():
     return size.columns, size.lines
 
 
+_fs_depth = 0
+_fs_old = None
+
+
+def _screen_enter():
+    global _fs_old
+    if termios and sys.stdin.isatty():
+        _fs_old = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin.fileno())
+    # alternate screen, hide cursor, report taps/clicks (SGR mouse mode)
+    sys.stdout.write(CSI + "?1049h" + CSI + "?25l" + CSI + "?1000h" + CSI + "?1006h" + CSI + "2J")
+    sys.stdout.flush()
+
+
+def _screen_leave():
+    sys.stdout.write(CSI + "0m" + CSI + "?1000l" + CSI + "?1006l" + CSI + "?25h" + CSI + "?1049l")
+    sys.stdout.flush()
+    if _fs_old:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, _fs_old)
+
+
 @contextmanager
 def fullscreen():
-    """Raw keyboard + alternate screen + hidden cursor, always restored."""
-    old = None
-    if termios and sys.stdin.isatty():
-        old = termios.tcgetattr(sys.stdin)
-        tty.setcbreak(sys.stdin.fileno())
-    sys.stdout.write(CSI + "?1049h" + CSI + "?25l" + CSI + "2J")
-    sys.stdout.flush()
+    """Raw keyboard + alternate screen + taps. Nested use is fine."""
+    global _fs_depth
+    _fs_depth += 1
+    if _fs_depth == 1:
+        _screen_enter()
     try:
         yield
     finally:
-        sys.stdout.write(CSI + "0m" + CSI + "?25h" + CSI + "?1049l")
-        sys.stdout.flush()
-        if old:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        _fs_depth -= 1
+        if _fs_depth == 0:
+            _screen_leave()
 
 
-_pending_keys = []
-KEYMAP = {"q": "q", "Q": "q", " ": " ", "n": "n", "N": "n", "p": "p", "P": "p",
-          "+": "+", "=": "+", "-": "-", "_": "-", "s": "s", "S": "s"}
+@contextmanager
+def cooked():
+    """Temporarily give the normal terminal back (for typing with input())."""
+    if _fs_depth == 0:
+        yield
+        return
+    _screen_leave()
+    try:
+        yield
+    finally:
+        _screen_enter()
 
 
-def read_key(timeout):
-    """Return a key name or None. Never blocks longer than `timeout` seconds."""
-    if _pending_keys:
-        return _pending_keys.pop(0)
+def mouse_reporting(on):
+    sys.stdout.write(CSI + ("?1000h" + CSI + "?1006h" if on else "?1000l" + CSI + "?1006l"))
+    sys.stdout.flush()
+
+
+_events = []
+_MOUSE_RE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+_CSI_RE = re.compile(r"\x1b[\[O]([0-9;]*)([A-Za-z~])")
+
+
+def _parse_input(text):
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\x1b":
+            m = _MOUSE_RE.match(text, i)
+            if m:
+                button, x, y, kind = int(m[1]), int(m[2]), int(m[3]), m[4]
+                if kind == "M":
+                    if button == 64:
+                        _events.append("wheelup")
+                    elif button == 65:
+                        _events.append("wheeldown")
+                    elif button & 3 == 0 and button < 32:
+                        _events.append(("tap", x, y))
+                i = m.end()
+                continue
+            m = _CSI_RE.match(text, i)
+            if m:
+                name = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}.get(m[2])
+                if m[2] == "~":
+                    name = {"5": "pageup", "6": "pagedown", "3": "delete"}.get(m[1])
+                if name:
+                    _events.append(name)
+                i = m.end()
+                continue
+            _events.append("esc")
+        elif ch in "\r\n":
+            _events.append("enter")
+        elif ch in "\x7f\x08":
+            _events.append("backspace")
+        elif ch >= " ":
+            _events.append(("char", ch))
+        i += 1
+
+
+def read_event(timeout):
+    """Next input event: 'up', 'enter', 'esc', ('char', c), ('tap', x, y)… or None."""
+    if _events:
+        return _events.pop(0)
     if termios is None or not sys.stdin.isatty():
         if timeout:
             time.sleep(timeout)
         return None
-    ready, _, _ = select.select([sys.stdin], [], [], max(0, timeout))
-    if not ready:
+    if not select.select([sys.stdin], [], [], timeout if timeout is None else max(0, timeout))[0]:
         return None
-    ch = os.read(sys.stdin.fileno(), 1).decode(errors="ignore")
-    if ch == "\x1b":
-        seq = ""
-        if select.select([sys.stdin], [], [], 0.02)[0]:
-            seq = os.read(sys.stdin.fileno(), 2).decode(errors="ignore")
-        return {"[D": "left", "[C": "right", "[A": "up", "[B": "down"}.get(seq)
-    return KEYMAP.get(ch)
+    fd = sys.stdin.fileno()
+    data = os.read(fd, 1024)
+    # escape sequences and Russian letters can arrive in pieces: wait a moment for the rest
+    while select.select([sys.stdin], [], [], 0.02)[0]:
+        more = os.read(fd, 1024)
+        if not more:
+            break
+        data += more
+    _parse_input(data.decode("utf-8", "ignore"))
+    return _events.pop(0) if _events else None
+
+
+KEYMAP = {"q": "q", "Q": "q", "й": "q", " ": " ", "n": "n", "N": "n", "т": "n",
+          "p": "p", "P": "p", "з": "p", "+": "+", "=": "+", "-": "-", "_": "-",
+          "s": "s", "S": "s", "ы": "s", "f": "f", "F": "f", "а": "f"}
+
+
+def read_key(timeout):
+    """Like read_event, but letters become player commands (Russian layout works too)."""
+    ev = read_event(timeout)
+    if isinstance(ev, tuple) and ev[0] == "char":
+        return KEYMAP.get(ev[1])
+    if ev == "esc":
+        return "q"
+    return ev
 
 
 def wait_with_keys(delay):
-    """Sleep up to `delay` seconds, but remember any key pressed meanwhile."""
+    """Sleep up to `delay` seconds, but keep any key pressed meanwhile."""
     if delay > 0:
-        key = read_key(delay)
-        if key:
-            _pending_keys.append(key)
+        ev = read_event(delay)
+        if ev is not None:
+            _events.insert(0, ev)
 
 
 def fmt_time(seconds):
@@ -118,6 +229,7 @@ def fmt_time(seconds):
 
 
 def fit(text, width):
+    text = str(text).replace("\n", " ")
     return text if len(text) <= width else text[:max(0, width - 1)] + "…"
 
 
@@ -132,6 +244,48 @@ def progress_line(t, duration, width, paused=False):
     bar_len = max(5, width - len(left) - len(right) - 5)
     done = int(bar_len * min(1.0, t / duration)) if duration else 0
     return f"{icon} {left} {'━' * done}●{'─' * (bar_len - done)} {right}"
+
+
+class Buttons:
+    """A row of big on-screen buttons (3 lines tall) that react to taps."""
+
+    def __init__(self, items):
+        self.items = items          # [(label, key), ...]
+        self.spans = []
+        self.top = -10
+
+    def draw(self, top, cols):
+        self.top = top
+        n = len(self.items)
+        base = sum(len(label) for label, _ in self.items) + n - 1
+        pad = max(1, min(4, (cols - base) // (2 * n)))
+        widths = [len(label) + 2 * pad for label, _ in self.items]
+        x = max(1, (cols - sum(widths) - (n - 1)) // 2 + 1)
+        self.spans = []
+        for (label, key), w in zip(self.items, widths):
+            self.spans.append((x, x + w - 1, key, label))
+            x += w + 1
+        out = []
+        for r in range(3):
+            out.append(f"{CSI}{top + r};1H{CSI}0m{CSI}2K")
+            for x0, x1, key, label in self.spans:
+                text = label.center(x1 - x0 + 1) if r == 1 else " " * (x1 - x0 + 1)
+                out.append(f"{CSI}{top + r};{x0}H{CSI}48;5;238;38;5;255;1m{text}{CSI}0m")
+        sys.stdout.write("".join(out))
+
+    def hit(self, x, y):
+        if self.top <= y <= self.top + 2:
+            for x0, x1, key, _ in self.spans:
+                if x0 - 1 <= x <= x1 + 1:
+                    return key
+        return None
+
+
+def tap_to_key(key, buttons, default=" "):
+    """Turn a tap into a player command: a button, or `default` (pause) elsewhere."""
+    if isinstance(key, tuple) and key[0] == "tap":
+        return buttons.hit(key[1], key[2]) or default
+    return key
 
 
 # ====================================================================== pictures
@@ -310,6 +464,10 @@ def probe(path):
 
 # ====================================================================== video
 
+FILE_BUTTONS = [("|<", "p"), ("<<", "left"), (">||", " "), (">>", "right"), (">|", "n"),
+                ("-", "-"), ("+", "+"), ("X", "q")]
+
+
 class VideoPlayer:
     def __init__(self, path, info, opts, audio, header):
         self.path, self.info, self.opts, self.audio, self.header = path, info, opts, audio, header
@@ -317,15 +475,18 @@ class VideoPlayer:
         self.fps = info["fps"]
         self.duration = info["duration"]
         cols, rows = term_size()
+        self.cols, self.rows = cols, rows
         if opts.width:
             cols = min(cols, opts.width)
         vw, vh = info["width"], info["height"]
-        scale = min(cols / vw, (rows - 2) * 2 / vh)
+        scale = min(cols / vw, max(2, rows - 5) * 2 / vh)
         self.w = max(2, int(vw * scale))
         self.h = max(2, int(vh * scale))
         if self.mode == "ascii":
             self.h //= 2                          # one char per pixel, cells are tall
         self.h -= self.h % 2
+        self.left = max(1, (self.cols - self.w) // 2 + 1)
+        self.buttons = Buttons(FILE_BUTTONS)
         self.video = None
         self.paused = False
 
@@ -343,6 +504,8 @@ class VideoPlayer:
         self.clock_start = time.monotonic()
         self.frame_index = 0
         self.paused = False
+        sys.stdout.write(CSI + "2J")
+        self.buttons.draw(self.rows - 2, self.cols)
 
     def stop(self):
         if self.video and self.video.poll() is None:
@@ -353,43 +516,42 @@ class VideoPlayer:
 
     def render(self, buf):
         w, h = self.w, self.h
-        out = []
         if self.mode == "color":
-            draw_rgb(buf, w, h)
+            draw_rgb(buf, w, h, left=self.left)
             return
+        out = []
         if self.mode == "gray":
             for y in range(0, h, 2):
                 top, bot = buf[y * w:(y + 1) * w], buf[(y + 1) * w:(y + 2) * w]
-                line, last = [], None
+                line, last = [f"{CSI}{y // 2 + 1};{self.left}H"], None
                 for x in range(w):
                     key = (232 + top[x] * 23 // 255, 232 + bot[x] * 23 // 255)
                     if key != last:
                         line.append(f"{CSI}38;5;{key[0]};48;5;{key[1]}m")
                         last = key
                     line.append("▀")
-                out.append("".join(line))
+                out.append("".join(line) + CSI + "0m")
         else:
             n = len(ASCII_RAMP) - 1
             for y in range(h):
-                out.append("".join(ASCII_RAMP[v * n // 255] for v in buf[y * w:(y + 1) * w]))
-        sys.stdout.write(CSI + "H" + (CSI + "0m\r\n").join(out) + CSI + "0m")
+                out.append(f"{CSI}{y + 1};{self.left}H" +
+                           "".join(ASCII_RAMP[v * n // 255] for v in buf[y * w:(y + 1) * w]))
+        sys.stdout.write("".join(out))
 
     def status(self, t):
-        cols, _ = term_size()
-        rows = self.h if self.mode == "ascii" else self.h // 2
-        put(rows + 1, fit(self.header + self.info["title"], cols), CSI + "1m")
-        put(rows + 2, fit(progress_line(t, self.duration, min(cols, max(self.w, 40)), self.paused), cols))
+        cols = self.cols
+        put(self.rows - 4, fit(self.header + self.info["title"], cols), CSI + "1m")
+        put(self.rows - 3, fit(progress_line(t, self.duration, cols, self.paused), cols))
         sys.stdout.flush()
 
     def run(self):
         """Play until the end or a key; returns 'end', 'next', 'prev' or 'quit'."""
         frame_size = self.w * self.h * (3 if self.mode == "color" else 1)
         frame_time = 1.0 / self.fps
-        sys.stdout.write(CSI + "2J")
         self.start(0.0)
         try:
             while True:
-                key = read_key(0.1 if self.paused else 0)
+                key = tap_to_key(read_key(0.1 if self.paused else 0), self.buttons)
                 now = self.position + self.frame_index * frame_time
                 if key in ("q", "n", "p"):
                     return {"q": "quit", "n": "next", "p": "prev"}[key]
@@ -404,7 +566,6 @@ class VideoPlayer:
                     self.audio.change_volume(10 if key in ("+", "up") else -10)
                 if key in ("left", "right"):
                     self.start(now + (-10 if key == "left" else 10))
-                    sys.stdout.write(CSI + "2J")
                     continue
                 if self.paused:
                     self.status(now)
@@ -487,6 +648,10 @@ def draw_bars(levels, top, height, cols, mode):
     sys.stdout.write("".join(out))
 
 
+RADIO_BUTTONS = [("|<", "p"), (">||", " "), (">|", "n"), ("-", "-"), ("+", "+"),
+                 ("★", "f"), ("X", "q")]
+
+
 class MusicPlayer:
     """Plays a song file or a radio stream with a dancing equalizer."""
     RATE = 8000
@@ -494,15 +659,18 @@ class MusicPlayer:
     WINDOW = 256
 
     def __init__(self, src, opts, audio, header, title, subtitle="",
-                 duration=0.0, live=False, cover=False):
+                 duration=0.0, live=False, cover=False, station=None):
         self.src, self.opts, self.audio, self.header = src, opts, audio, header
         self.title, self.subtitle, self.duration, self.live = title, subtitle, duration, live
         self.cover = cover
+        self.station = station
         self.viz = None
         self.paused = False
         self.window = [0.0] * self.WINDOW
         self.now_playing = None
         self.last_title = 0.0
+        self.flash = ("", 0.0)
+        self.buttons = Buttons(RADIO_BUTTONS if live else FILE_BUTTONS)
 
     def start(self, t=0.0):
         self.stop()
@@ -531,7 +699,7 @@ class MusicPlayer:
             cols = min(cols, self.opts.width)
         self.cols, self.rows = cols, rows
         self.art = None
-        art_rows = (rows - 9) // 2
+        art_rows = (rows - 14) // 2
         if self.cover and art_rows >= 5:
             side = min(cols, art_rows * 2)
             side -= side % 2
@@ -540,11 +708,12 @@ class MusicPlayer:
                 self.art = (pixels, side, (cols - side) // 2 + 1)
         self.text_top = (self.art[1] // 2 + 2) if self.art else 2
         self.bars_top = self.text_top + 3
-        self.bars_h = max(3, rows - self.bars_top - 2)
+        self.bars_h = max(3, rows - self.bars_top - 5)
         self.spectrum = Spectrum(max(8, min(32, cols // 2)), self.RATE)
         sys.stdout.write(CSI + "2J")
         if self.art:
             draw_rgb(self.art[0], self.art[1], self.art[1], top=1, left=self.art[2], mode=self.opts.mode)
+        self.buttons.draw(rows - 2, cols)
 
     def draw(self, levels):
         if self.live and time.monotonic() - self.last_title > 2:
@@ -553,20 +722,20 @@ class MusicPlayer:
             if live_title and live_title != self.src:
                 self.now_playing = live_title
         cols = self.cols
-        put(self.text_top, fit(self.header + self.title, cols), CSI + "1m")
+        star = "★ " if self.station and is_favorite(self.station) else ""
+        put(self.text_top, fit(star + self.header + self.title, cols), CSI + "1m")
         sub = "♪ " + self.now_playing if self.now_playing else self.subtitle
         put(self.text_top + 1, fit(sub, cols), CSI + "2m")
         draw_bars(levels, self.bars_top, self.bars_h, cols, self.opts.mode)
-        if self.live:
+        if time.monotonic() < self.flash[1]:
+            put(self.rows - 3, fit(self.flash[0], cols), CSI + "33m")
+        elif self.live:
             icon = "⏸ пауза" if self.paused else f"{CSI}31m●{CSI}0m В ЭФИРЕ"
-            status = f"{icon}  {fmt_time(time.monotonic() - self.clock_start)}  громкость {self.audio.volume}%"
-            put(self.rows - 1, status)
-            help_line = "␣ пауза  n/p станция  +/- звук  q выход"
+            put(self.rows - 3, f"{icon}  {fmt_time(time.monotonic() - self.clock_start)}"
+                               f"  громкость {self.audio.volume}%")
         else:
             t = self.position + self.frames / self.FPS
-            put(self.rows - 1, fit(progress_line(t, self.duration, cols, self.paused), cols))
-            help_line = "␣ пауза  ←→ 10с  n/p трек  +/- звук  q выход"
-        put(self.rows, fit(help_line, cols), CSI + "2m")
+            put(self.rows - 3, fit(progress_line(t, self.duration, cols, self.paused), cols))
         sys.stdout.flush()
 
     def feed(self, chunk):
@@ -583,9 +752,13 @@ class MusicPlayer:
         self.start(0.0)
         try:
             while True:
-                key = read_key(0)
+                key = tap_to_key(read_key(0), self.buttons)
                 if key in ("q", "n", "p"):
                     return {"q": "quit", "n": "next", "p": "prev"}[key]
+                if key == "f" and self.station:
+                    added = toggle_favorite(self.station)
+                    self.flash = ("★ Добавлено в избранное" if added else "Убрано из избранного",
+                                  time.monotonic() + 2)
                 if key == " ":
                     self.paused = not self.paused
                     if self.paused:
@@ -598,6 +771,7 @@ class MusicPlayer:
                         self.clock_start += time.monotonic() - self.pause_started
                 if key in ("+", "up", "-", "down"):
                     self.audio.change_volume(10 if key in ("+", "up") else -10)
+                    self.flash = (f"Громкость {self.audio.volume}%", time.monotonic() + 1.5)
                 if key in ("left", "right") and not self.live and self.duration:
                     t = self.position + self.frames / self.FPS
                     self.start(t + (-10 if key == "left" else 10))
@@ -658,10 +832,10 @@ def collect_files(path, shuffle):
     return files
 
 
-def play_list(items, opts, make_player):
+def play_list(items, opts, make_player, start=0):
     """Play items in order; n/p move around, q quits."""
     audio = AudioOut(not opts.no_audio)
-    i = 0
+    i = start
     direction = 1
     errors = 0
     with fullscreen():
@@ -673,7 +847,9 @@ def play_list(items, opts, make_player):
                     errors = 0
                 except Exception as e:   # broken file: show it and skip
                     errors += 1
-                    put(1, fit(f"Пропускаю {items[i]}: {e}", term_size()[0]))
+                    sys.stdout.write(CSI + "2J")
+                    put(1, fit(f"Пропускаю {items[i] if isinstance(items[i], str) else ''}: {e}",
+                               term_size()[0]))
                     sys.stdout.flush()
                     time.sleep(1)
                     if errors >= len(items):
@@ -710,13 +886,21 @@ RADIO_HOSTS = ["de1.api.radio-browser.info", "de2.api.radio-browser.info",
                "fi1.api.radio-browser.info", "all.api.radio-browser.info"]
 
 
-def radio_search(words):
-    """Find popular working stations by genre tag, falling back to a name search."""
+class RadioError(Exception):
+    pass
+
+
+def radio_search(words="", country=""):
+    """Find popular working stations by genre tag (then by name), optionally in one country."""
     last_error = None
-    for field in ("tag", "name"):
+    fields = ("tag", "name") if words else (None,)
+    for field in fields:
         for host in RADIO_HOSTS:
-            params = {field: words, "limit": 40, "order": "clickcount", "reverse": "true",
-                      "hidebroken": "true"}
+            params = {"limit": 60, "order": "clickcount", "reverse": "true", "hidebroken": "true"}
+            if field:
+                params[field] = words
+            if country:
+                params["countrycode"] = country
             url = f"https://{host}/json/stations/search?" + urllib.parse.urlencode(params)
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -731,41 +915,68 @@ def radio_search(words):
                 return stations
             break       # this host answered, just no results: try the other field
     if last_error:
-        sys.exit(f"Не получилось найти радио (нет интернета?): {last_error}")
+        raise RadioError(f"Не получилось найти радио (нет интернета?)\n{last_error}")
     return []
 
 
+def station_info(s):
+    parts = [s.get("country") or "", (s.get("tags") or "").replace(",", ", ")[:40]]
+    if s.get("bitrate"):
+        parts.append(f"{s['bitrate']} kbps")
+    return " · ".join(p for p in parts if p)
+
+
+def favorites():
+    return load_json("favorites.json", [])
+
+
+def is_favorite(station):
+    return any(f.get("url_resolved") == station.get("url_resolved") for f in favorites())
+
+
+def toggle_favorite(station):
+    """Add or remove a station; returns True if it was added."""
+    favs = favorites()
+    rest = [f for f in favs if f.get("url_resolved") != station.get("url_resolved")]
+    added = len(rest) == len(favs)
+    if added:
+        rest.append({k: station.get(k, "") for k in
+                     ("name", "url_resolved", "country", "tags", "bitrate")})
+    save_json("favorites.json", rest)
+    return added
+
+
+def play_stations(stations, opts, start=0):
+    def make(station, audio, header):
+        return MusicPlayer(station["url_resolved"], opts, audio, header,
+                           (station.get("name") or "Радио").strip(), station_info(station),
+                           live=True, station=station)
+    play_list(stations, opts, make, start)
+
+
 def run_radio(opts):
+    """Command line mode: --radio GENRE or --radio URL."""
     query = opts.radio
     if query.startswith(("http://", "https://")):
-        stations = [{"name": query, "url_resolved": query, "tags": "", "country": ""}]
-    else:
-        print(f"Ищу радио: {query} …")
+        play_stations([{"name": query, "url_resolved": query}], opts)
+        return
+    print(f"Ищу радио: {query} …")
+    try:
         stations = radio_search(query)
-        if not stations:
-            sys.exit("Ничего не нашлось. Попробуй другое слово: pop, rock, jazz, lofi, dance, russian")
-        print()
-        for n, s in enumerate(stations, 1):
-            extra = ", ".join(x for x in (s.get("country") or "", (s.get("tags") or "")[:30]) if x)
-            print(f"{n:3}. {s['name'].strip()[:40]}  {CSI}2m{extra}{CSI}0m")
-        print()
-        try:
-            choice = input("Номер станции (Enter = 1): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            return
-        start = int(choice) - 1 if choice.isdigit() and 1 <= int(choice) <= len(stations) else 0
-        stations = stations[start:] + stations[:start]
-
-    def make(station, audio, header):
-        sub = ", ".join(x for x in (station.get("country") or "", station.get("tags") or "") if x)
-        return MusicPlayer(station["url_resolved"], opts, audio, header,
-                           station["name"].strip(), sub, live=True)
-    play_list(stations, opts, make)
+    except RadioError as e:
+        sys.exit(str(e))
+    if not stations:
+        sys.exit("Ничего не нашлось. Попробуй другое слово: pop, rock, jazz, lofi, dance, russian")
+    with fullscreen():
+        choice = menu(f"📻 Радио: {query}", [((s.get("name") or "?").strip(), station_info(s))
+                                            for s in stations])
+        if choice is not None:
+            play_stations(stations, opts, choice)
 
 
 # ====================================================================== Spotify
 
-SPOTIFY_CFG = os.path.expanduser("~/.config/termplay/spotify.json")
+SPOTIFY_CFG = os.path.join(CONFIG_DIR, "spotify.json")
 SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
 SPOTIFY_SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
 
@@ -782,17 +993,10 @@ class Spotify:
     """Talks to the Spotify Web API (official). Login uses PKCE: no secret key needed."""
 
     def __init__(self):
-        try:
-            with open(SPOTIFY_CFG) as f:
-                self.cfg = json.load(f)
-        except (OSError, ValueError):
-            self.cfg = {}
+        self.cfg = load_json("spotify.json", {})
 
     def save(self):
-        os.makedirs(os.path.dirname(SPOTIFY_CFG), exist_ok=True)
-        fd = os.open(SPOTIFY_CFG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(self.cfg, f)
+        save_json("spotify.json", self.cfg)
 
     def login(self):
         if not self.cfg.get("client_id"):
@@ -801,7 +1005,7 @@ class Spotify:
             try:
                 cid = input("Вставь Client ID и нажми Enter: ").strip()
             except (EOFError, KeyboardInterrupt):
-                sys.exit("\nОтменено.")
+                sys.exit("Отменено.")
             if not cid:
                 sys.exit("Client ID не введён.")
             self.cfg["client_id"] = cid
@@ -844,7 +1048,7 @@ class Spotify:
             while "code" not in result:
                 server.handle_request()
         except KeyboardInterrupt:
-            sys.exit("\nОтменено.")
+            sys.exit("Отменено.")
         finally:
             server.server_close()
         if not result.get("code"):
@@ -902,6 +1106,10 @@ class Spotify:
         return 401, None
 
 
+SPOTIFY_BUTTONS = [("|<", "p"), (">||", " "), (">|", "n"), ("-", "-"), ("+", "+"),
+                   ("MIX", "s"), ("X", "q")]
+
+
 class SpotifyRemote:
     """Full-screen remote: cover art, track, progress, and buttons."""
 
@@ -914,6 +1122,7 @@ class SpotifyRemote:
         self.art_for = None
         self.art_side = 0
         self.need_clear = True
+        self.buttons = Buttons(SPOTIFY_BUTTONS)
         self.commands = queue.Queue()
         self.lock = threading.Lock()
         self.refresh_soon = threading.Event()
@@ -993,7 +1202,7 @@ class SpotifyRemote:
         if self.opts.width:
             cols = min(cols, self.opts.width)
         self.cols, self.rows = cols, rows
-        side = min(cols, max(0, (rows - 9) * 2))
+        side = min(cols, max(0, (rows - 12) * 2))
         self.art_side = side - side % 2
         with self.lock:
             self.need_clear = True
@@ -1009,6 +1218,7 @@ class SpotifyRemote:
             if art:
                 draw_rgb(art, self.art_side, self.art_side, top=1,
                          left=(cols - self.art_side) // 2 + 1, mode=self.opts.mode)
+            self.buttons.draw(rows - 2, cols)
         top = self.art_side // 2 + 2 if art else 2
         if st and st.get("item"):
             item = st["item"]
@@ -1036,8 +1246,7 @@ class SpotifyRemote:
             for r in range(top, top + 6):
                 put(r, "")
             put(top, "Spotify", CSI + "1;32m")
-        put(rows - 1, fit(msg, cols), CSI + "33m")
-        put(rows, fit("␣ пауза  n/p трек  +/- звук  s микс  q выход", cols), CSI + "2m")
+        put(rows - 3, fit(msg, cols), CSI + "33m")
         sys.stdout.flush()
 
     def volume(self, delta):
@@ -1064,7 +1273,7 @@ class SpotifyRemote:
                         self.art_for = None
                         self.refresh_soon.set()
                     self.draw()
-                    key = read_key(0.25)
+                    key = tap_to_key(read_key(0.25), self.buttons, default=None)
                     if key == "q":
                         break
                     if key == " ":
@@ -1104,47 +1313,414 @@ def run_spotify(opts):
         print("Вышел из Spotify (данные входа удалены).")
         return
     if not sp.cfg.get("refresh_token"):
-        sp.login()
+        with cooked():
+            sp.login()
     SpotifyRemote(sp, opts).run()
+
+
+# ====================================================================== menus (the interface)
+
+MENU_BUTTONS = [("< Назад", "esc"), ("▲", "up"), ("▼", "down"), ("OK", "enter")]
+HILITE = CSI + "48;5;25;38;5;255;1m"
+
+
+def menu(title, items, selected=0, subtitle=""):
+    """Scrollable list. items = [(label, hint)]. Returns the chosen index, or None for back.
+    Works with arrows + Enter, mouse wheel, or a tap on an item."""
+    if not items:
+        return None
+    selected = max(0, min(selected, len(items) - 1))
+    buttons = Buttons(MENU_BUTTONS)
+    offset = 0
+    dirty = True
+    size = None
+    hit_rows = {}
+    while True:
+        if term_size() != size:
+            size = term_size()
+            dirty = True
+        cols, rows = size
+        item_h = 2 if rows >= 24 else 1          # two lines per item: easier to tap
+        list_top = 4 if subtitle else 3
+        visible = max(1, (rows - list_top - 4) // item_h)
+        if selected < offset:
+            offset = selected
+        elif selected >= offset + visible:
+            offset = selected - visible + 1
+        if dirty:
+            dirty = False
+            sys.stdout.write(CSI + "2J")
+            put(1, fit(title, cols), CSI + "1;38;5;81m")
+            if subtitle:
+                put(2, fit(subtitle, cols), CSI + "2m")
+            hit_rows = {}
+            for n in range(visible):
+                idx = offset + n
+                row = list_top + n * item_h
+                if idx >= len(items):
+                    break
+                label, hint = items[idx]
+                style = HILITE if idx == selected else ""
+                if item_h == 2:
+                    put(row, fit(" " + label, cols - 1).ljust(cols - 1), style)
+                    put(row + 1, fit("   " + (hint or ""), cols - 1), CSI + "2m")
+                else:
+                    text = " " + label + (f"  {CSI}2m{hint}" if hint and idx != selected else "")
+                    put(row, fit(text, cols - 1).ljust(cols - 1), style)
+                for r in range(row, row + item_h):
+                    hit_rows[r] = idx
+            if offset > 0:
+                sys.stdout.write(f"{CSI}{list_top - 1};{cols - 2}H{CSI}2m▲{CSI}0m")
+            if offset + visible < len(items):
+                sys.stdout.write(f"{CSI}{rows - 4};{cols - 2}H{CSI}2m▼{CSI}0m")
+            buttons.draw(rows - 2, cols)
+            sys.stdout.flush()
+
+        ev = read_event(0.5)
+        if ev is None:
+            continue
+        if isinstance(ev, tuple) and ev[0] == "tap":
+            button = buttons.hit(ev[1], ev[2])
+            if button:
+                ev = button
+            elif ev[2] in hit_rows:
+                return hit_rows[ev[2]]
+            else:
+                continue
+        if isinstance(ev, tuple) and ev[0] == "char":
+            ev = {"q": "esc", "й": "esc", "k": "up", "j": "down"}.get(ev[1], ev[1])
+        dirty = True
+        if ev in ("up", "wheelup"):
+            selected = (selected - 1) % len(items)
+        elif ev in ("down", "wheeldown"):
+            selected = (selected + 1) % len(items)
+        elif ev == "pageup":
+            selected = max(0, selected - visible)
+        elif ev == "pagedown":
+            selected = min(len(items) - 1, selected + visible)
+        elif ev in ("enter", "right"):
+            return selected
+        elif ev in ("esc", "left", "backspace"):
+            return None
+
+
+def text_input(title, prompt, initial=""):
+    """Ask for a line of text (Russian works). Returns the text, or None for back."""
+    text = initial
+    mouse_reporting(False)     # so a tap on the screen opens the phone keyboard
+    sys.stdout.write(CSI + "?25h")
+    try:
+        while True:
+            cols, rows = term_size()
+            sys.stdout.write(CSI + "2J")
+            put(1, fit(title, cols), CSI + "1;38;5;81m")
+            put(3, fit(prompt, cols))
+            put(6, "Enter — готово, Esc — назад", CSI + "2m")
+            put(7, "(клавиатура не видна? нажми на экран)", CSI + "2m")
+            shown = text[-(cols - 4):]
+            put(4, "> " + shown, CSI + "1m")
+            sys.stdout.write(f"{CSI}4;{len(shown) + 3}H")
+            sys.stdout.flush()
+            ev = read_event(None)
+            if ev == "enter":
+                return text.strip()
+            if ev == "esc":
+                return None
+            if ev == "backspace":
+                text = text[:-1]
+            elif isinstance(ev, tuple) and ev[0] == "char":
+                text += ev[1]
+    finally:
+        sys.stdout.write(CSI + "?25l")
+        mouse_reporting(True)
+
+
+def show_message(text, wait=True):
+    cols, rows = term_size()
+    sys.stdout.write(CSI + "2J")
+    lines = []
+    for paragraph in str(text).split("\n"):
+        while len(paragraph) > cols - 2:
+            cut = paragraph.rfind(" ", 0, cols - 2)
+            cut = cut if cut > 0 else cols - 2
+            lines.append(paragraph[:cut])
+            paragraph = paragraph[cut:].lstrip()
+        lines.append(paragraph)
+    top = max(1, rows // 2 - len(lines) // 2 - 1)
+    for n, line in enumerate(lines):
+        put(top + n, " " + line)
+    if wait:
+        put(top + len(lines) + 2, " Нажми любую клавишу или на экран…", CSI + "2m")
+    sys.stdout.flush()
+    if wait:
+        while read_event(None) is None:
+            pass
+
+
+def short_path(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
+def human_size(n):
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.1f} ТБ"
+
+
+def browse(start, opts):
+    """Folder browser: open folders, play a file (and the rest of the folder after it)."""
+    path = os.path.abspath(start)
+    remembered = {}
+    while True:
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: e.name.lower())
+        except OSError as e:
+            show_message(f"Не открывается папка:\n{short_path(path)}\n{e}")
+            parent = os.path.dirname(path)
+            if parent == path:
+                return
+            path = parent
+            continue
+        dirs = [e for e in entries if not e.name.startswith(".") and e.is_dir()]
+        files = [e for e in entries if not e.name.startswith(".") and e.is_file()
+                 and os.path.splitext(e.name)[1].lower() in MEDIA_EXT]
+        items, actions = [], []
+        parent = os.path.dirname(path)
+        if parent != path:
+            items.append(("⬆  Наверх", short_path(parent)))
+            actions.append(("dir", parent))
+        if files:
+            items.append(("▶  Играть всё по порядку", f"{len(files)} файлов"))
+            actions.append(("all", False))
+            items.append(("🔀 Играть всё вперемешку", ""))
+            actions.append(("all", True))
+        for d in dirs:
+            items.append(("📁 " + d.name, "папка"))
+            actions.append(("dir", d.path))
+        for n, f in enumerate(files):
+            icon = "🎬" if os.path.splitext(f.name)[1].lower() in VIDEO_EXT else "🎵"
+            try:
+                size = human_size(f.stat().st_size)
+            except OSError:
+                size = ""
+            items.append((f"{icon} {f.name}", size))
+            actions.append(("file", n))
+        if not dirs and not files:
+            items.append(("(здесь нет видео и музыки)", "нажми «Назад»"))
+            actions.append(("none", None))
+
+        choice = menu("📂 " + short_path(path), items, remembered.get(path, 0),
+                      "Выбери файл или папку")
+        if choice is None:
+            return
+        remembered[path] = choice
+        kind, value = actions[choice]
+        paths = [f.path for f in files]
+        if kind == "dir":
+            path = value
+        elif kind == "all":
+            if value:
+                random.shuffle(paths)
+            play_list(paths, opts, make_file_player(opts))
+        elif kind == "file":
+            play_list(paths, opts, make_file_player(opts), start=value)
+
+
+RADIO_GENRES = [
+    ("🔥 Популярное", "", ""),
+    ("🎤 Поп", "pop", ""),
+    ("🎸 Рок", "rock", ""),
+    ("🖤 Пост-панк", "post-punk", ""),
+    ("🎸 Русский рок", "rock", "RU"),
+    ("🖤 Русский пост-панк", "post-punk", "RU"),
+    ("🎤 Русские хиты", "pop", "RU"),
+    ("🌙 Darkwave / Coldwave", "darkwave", ""),
+    ("🌊 New Wave", "new wave", ""),
+    ("☕ Lo-fi", "lofi", ""),
+    ("🎷 Джаз", "jazz", ""),
+    ("🎧 Хип-хоп", "hip-hop", ""),
+    ("⚡ Электроника", "electronic", ""),
+    ("💃 Танцевальная", "dance", ""),
+    ("😌 Чилаут", "chillout", ""),
+    ("🤘 Метал", "metal", ""),
+    ("🌿 Инди", "indie", ""),
+    ("🎻 Классика", "classical", ""),
+    ("📰 Новости", "news", ""),
+]
+
+
+def pick_and_play_stations(stations, opts, title):
+    sel = 0
+    while True:
+        items = [(("★ " if is_favorite(s) else "") + (s.get("name") or "?").strip(), station_info(s))
+                 for s in stations]
+        choice = menu(title, items, sel, f"Найдено станций: {len(stations)}")
+        if choice is None:
+            return
+        sel = choice
+        play_stations(stations, opts, choice)
+
+
+def radio_menu(opts, settings):
+    sel = 0
+    while True:
+        country = settings.get("radio_country", "")
+        items = [("⭐ Избранные станции", f"{len(favorites())} шт."),
+                 ("🔍 Поиск по названию или жанру", "например: Европа, Maximum, synthwave"),
+                 ("🌍 Страна: " + ("только Россия" if country == "RU" else "все страны"),
+                  "нажми, чтобы переключить")]
+        items += [(label, f"жанр: {tag or 'любой'}" + (" · Россия" if c else "")) for label, tag, c in RADIO_GENRES]
+        choice = menu("📻 Радио", items, sel, "Выбери жанр")
+        if choice is None:
+            return
+        sel = choice
+        if choice == 0:
+            favs = favorites()
+            if not favs:
+                show_message("Пока пусто.\n\nВо время радио нажми ★ (или клавишу f),\n"
+                             "чтобы добавить станцию в избранное.")
+            else:
+                pick_and_play_stations(favs, opts, "⭐ Избранные станции")
+            continue
+        if choice == 2:
+            settings["radio_country"] = "" if country == "RU" else "RU"
+            save_json("settings.json", settings)
+            continue
+        if choice == 1:
+            words = text_input("🔍 Поиск радио", "Название станции или жанр:")
+            if not words:
+                continue
+            title, tag, cc = f"🔍 {words}", words, country
+        else:
+            label, tag, cc = RADIO_GENRES[choice - 3]
+            title = "📻 " + label
+            cc = cc or country
+        show_message("Ищу станции…", wait=False)
+        try:
+            stations = radio_search(tag, cc)
+        except RadioError as e:
+            show_message(str(e))
+            continue
+        if not stations:
+            hint = "\nПопробуй выключить фильтр «только Россия»." if cc else ""
+            show_message("Ничего не нашлось 😕" + hint)
+            continue
+        pick_and_play_stations(stations, opts, title)
+
+
+def first_existing(*paths):
+    for p in paths:
+        p = os.path.expanduser(p)
+        if os.path.isdir(p):
+            return p
+    return os.path.expanduser("~")
+
+
+MODES = [("color", "цветная"), ("gray", "чёрно-белая"), ("ascii", "из символов")]
+
+
+def main_menu(opts):
+    settings = load_json("settings.json", {})
+    if settings.get("mode") in dict(MODES) and opts.mode_default:
+        opts.mode = settings["mode"]
+    sel = 0
+    with fullscreen():
+        while True:
+            mode_name = dict(MODES)[opts.mode]
+            items = [("🎬 Видео и музыка из «Загрузок»", "папка Download"),
+                     ("📂 Все папки телефона", "музыка, видео, камера…"),
+                     ("📻 Радио", "тысячи бесплатных станций"),
+                     ("🟢 Spotify", "пульт для приложения Spotify (нужен Premium)"),
+                     ("🎨 Картинка: " + mode_name, "нажми, чтобы переключить"),
+                     ("❓ Как пользоваться", ""),
+                     ("✖  Выход", "")]
+            choice = menu("▶ termplay", items, sel, "Стрелки + Enter или нажимай пальцем")
+            if choice is None or choice == 6:
+                return
+            sel = choice
+            try:
+                if choice == 0:
+                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                elif choice == 1:
+                    browse(first_existing("~/storage/shared", "~/storage", "~"), opts)
+                elif choice == 2:
+                    radio_menu(opts, settings)
+                elif choice == 3:
+                    run_spotify(opts)
+                elif choice == 4:
+                    names = [m for m, _ in MODES]
+                    opts.mode = names[(names.index(opts.mode) + 1) % len(names)]
+                    settings["mode"] = opts.mode
+                    save_json("settings.json", settings)
+                elif choice == 5:
+                    show_message(
+                        "В меню: нажимай на пункт пальцем или выбирай стрелками и Enter. "
+                        "Кнопка «< Назад» внизу возвращает назад.\n\n"
+                        "В плеере кнопки внизу:\n"
+                        "|<  >|  предыдущий / следующий\n"
+                        "<<  >>  перемотка на 10 секунд\n"
+                        ">||     пауза\n"
+                        "-  +    громкость\n"
+                        "★       станцию в избранное\n"
+                        "X       выход\n\n"
+                        "Нажатие на картинку тоже ставит паузу.")
+            except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
+                if e.code not in (None, 0):
+                    show_message(str(e.code))
+            except KeyboardInterrupt:
+                pass
+            except Exception as e:
+                show_message(f"Что-то пошло не так:\n{e}")
 
 
 # ====================================================================== main
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Видео, музыка, радио и пульт Spotify прямо в терминале.")
+        description="Видео, музыка, радио и пульт Spotify прямо в терминале. "
+                    "Без параметров открывается меню.")
     ap.add_argument("path", nargs="?", help="видео/песня или папка с ними")
     ap.add_argument("--radio", metavar="ЖАНР", nargs="?", const="pop",
                     help="интернет-радио: жанр (rock, jazz, lofi, russian…) или ссылка на поток")
     ap.add_argument("--spotify", action="store_true", help="пульт для приложения Spotify")
     ap.add_argument("--spotify-logout", action="store_true", help="забыть вход в Spotify")
     ap.add_argument("--shuffle", action="store_true", help="перемешать файлы в папке")
-    ap.add_argument("--mode", choices=["color", "gray", "ascii"], default="color",
+    ap.add_argument("--mode", choices=["color", "gray", "ascii"], default=None,
                     help="color (по умолчанию), gray или ascii")
     ap.add_argument("--no-audio", action="store_true", help="без звука")
     ap.add_argument("--width", type=int, help="ограничить ширину (меньше = быстрее)")
     opts = ap.parse_args()
+    opts.mode_default = opts.mode is None
+    opts.mode = opts.mode or "color"
 
     if opts.spotify or opts.spotify_logout:
-        run_spotify(opts)
+        try:
+            run_spotify(opts)
+        except KeyboardInterrupt:
+            pass
         return
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         sys.exit("Нет ffmpeg. В Termux выполни:  pkg install ffmpeg")
     if not opts.no_audio and not (shutil.which("mpv") or shutil.which("ffplay")):
         print("(нет mpv: будет без звука. В Termux: pkg install mpv)")
         time.sleep(1.5)
-    if opts.radio:
-        run_radio(opts)
-        return
-    if not opts.path:
-        ap.print_help()
-        return
-    if not os.path.exists(opts.path):
-        sys.exit(f"Не нашёл: {opts.path}")
-    files = collect_files(opts.path, opts.shuffle)
-    if not files:
-        sys.exit("В этой папке нет видео или музыки.")
-    play_list(files, opts, make_file_player(opts))
+    try:
+        if opts.radio:
+            run_radio(opts)
+        elif not opts.path:
+            main_menu(opts)
+        else:
+            if not os.path.exists(opts.path):
+                sys.exit(f"Не нашёл: {opts.path}")
+            files = collect_files(opts.path, opts.shuffle)
+            if not files:
+                sys.exit("В этой папке нет видео или музыки.")
+            play_list(files, opts, make_file_player(opts))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
