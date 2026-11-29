@@ -15,6 +15,7 @@ Keys:  space pause | left/right seek 10s | n / p next / previous
 """
 
 import argparse
+import array
 import base64
 import hashlib
 import http.server
@@ -253,63 +254,146 @@ def put(row, text, style=""):
     sys.stdout.write(f"{CSI}{row};1H{CSI}0m{CSI}2K{style}{text}{CSI}0m")
 
 
-def progress_line(t, duration, width, paused=False, accent=81):
-    """Coloured progress bar exactly `width` cells wide."""
-    icon = f"{CSI}38;5;220m⏸" if paused else f"{CSI}38;5;78m▶"
-    left, right = fmt_time(t), fmt_time(duration)
-    bar_len = max(5, width - len(left) - len(right) - 5)
-    done = int(bar_len * min(1.0, t / duration)) if duration else 0
-    return (f"{icon}{CSI}0m {left} {CSI}38;5;{accent}m{'━' * done}{CSI}1;38;5;255m●{CSI}0m"
-            f"{CSI}38;5;238m{'─' * (bar_len - done)}{CSI}0m {CSI}2m{right}{CSI}0m")
+def center(text, width):
+    """Centre `text` in `width` cells (emoji-aware)."""
+    text = fit(text, width)
+    left = max(0, (width - disp_width(text)) // 2)
+    return " " * left + text
+
+
+WAVE_CHARS = "▁▂▃▄▅▆▇█"
+GREY, DIM, DARK, WHITE = CSI + "38;5;250m", CSI + "38;5;245m", CSI + "38;5;239m", CSI + "1;38;5;255m"
+
+
+def seek_bar(frac, width, wave=None):
+    """A thin line, or the song's waveform; played part white, the rest grey."""
+    frac = max(0.0, min(1.0, frac))
+    width = max(4, width)
+    done = min(width, int(width * frac + 0.5))
+    if wave:
+        chars = "".join(WAVE_CHARS[min(7, int(wave[min(len(wave) - 1, i * len(wave) // width)] * 7.99))]
+                        for i in range(width))
+        return f"{CSI}38;5;255m{chars[:done]}{DARK}{chars[done:]}{CSI}0m"
+    if done >= width:
+        return f"{CSI}38;5;255m{'━' * (width - 1)}●{CSI}0m"
+    return f"{CSI}38;5;255m{'━' * done}●{DARK}{'─' * (width - done - 1)}{CSI}0m"
+
+
+def time_row(t, duration, width):
+    left, right = fmt_time(t), fmt_time(duration) if duration else ""
+    return f"{DIM}  {left}{' ' * max(1, width - 4 - len(left) - len(right))}{right}{CSI}0m"
+
+
+def waveform(path, n):
+    """Loudness of the whole file squeezed into n numbers 0..1 (for the seek bar)."""
+    try:
+        res = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-i", path, "-vn", "-ac", "1",
+                              "-ar", "1000", "-f", "s16le", "-"],
+                             capture_output=True, stdin=DEVNULL, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    samples = array.array("h")
+    samples.frombytes(res.stdout[:len(res.stdout) // 2 * 2])
+    if len(samples) < n:
+        return None
+    step = len(samples) // n
+    peaks = []
+    for i in range(n):
+        chunk = samples[i * step:(i + 1) * step]
+        peaks.append(max(max(chunk), -min(chunk)))
+    top = max(peaks) or 1
+    return [max(0.05, (p / top) ** 0.7) for p in peaks]
 
 
 class Buttons:
-    """A row of big on-screen buttons (3 lines tall) that react to taps."""
+    """A row of buttons drawn only with symbols. Taps hit the nearest button (3 rows tall)."""
 
-    def __init__(self, items):
-        self.items = [(it[0], it[1], it[2] if len(it) > 2 else 237) for it in items]  # (label, key, bg)
+    def __init__(self, items, gap=3):
+        self.items = items          # [(label or function returning label, key)]
+        self.gap = gap
         self.spans = []
-        self.top = -10
+        self.row = -10
 
-    def draw(self, top, cols):
-        self.top = top
-        n = len(self.items)
-        base = sum(len(label) for label, _, _ in self.items) + n - 1
-        pad = max(1, min(4, (cols - base) // (2 * n)))
-        widths = [len(label) + 2 * pad for label, _, _ in self.items]
-        x = max(1, (cols - sum(widths) - (n - 1)) // 2 + 1)
+    def draw(self, row, cols, active=None):
+        self.row = row
+        labels = [label() if callable(label) else label for label, _ in self.items]
+        n = len(labels)
+        total = sum(disp_width(t) for t in labels)
+        gap = max(1, min(self.gap * 2, (cols - total) // max(1, n + 1)))
+        x = max(1, (cols - total - gap * (n - 1)) // 2 + 1)
         self.spans = []
-        for (label, key, bg), w in zip(self.items, widths):
-            self.spans.append((x, x + w - 1, key, label, bg))
-            x += w + 1
-        out = []
-        for r in range(3):
-            out.append(f"{CSI}{top + r};1H{CSI}0m{CSI}2K")
-            for x0, x1, key, label, bg in self.spans:
-                w = x1 - x0 + 1
-                # a little 3D look: lighter top edge, darker bottom edge
-                if r == 0:
-                    text = f"{CSI}38;5;{bg};49m" + "▄" * w
-                elif r == 1:
-                    text = f"{CSI}48;5;{bg};38;5;255;1m" + label.center(w)
-                else:
-                    text = f"{CSI}38;5;{bg};49m" + "▀" * w
-                out.append(f"{CSI}{top + r};{x0}H{text}{CSI}0m")
+        out = [f"{CSI}{row};1H{CSI}0m{CSI}2K"]
+        for (_, key), text in zip(self.items, labels):
+            style = WHITE if key == active else GREY
+            out.append(f"{CSI}{row};{x}H{style}{text}{CSI}0m")
+            self.spans.append((x, x + disp_width(text) - 1, key))
+            x += disp_width(text) + gap
         sys.stdout.write("".join(out))
 
     def hit(self, x, y):
-        if self.top <= y <= self.top + 2:
-            for x0, x1, key, _, _ in self.spans:
-                if x0 - 1 <= x <= x1 + 1:
-                    return key
-        return None
+        if abs(y - self.row) > 1 or not self.spans:
+            return None
+
+        def distance(span):
+            return 0 if span[0] <= x <= span[1] else min(abs(x - span[0]), abs(x - span[1]))
+        best = min(self.spans, key=distance)
+        return best[2] if distance(best) <= 3 else None
 
 
-def tap_to_key(key, buttons, default=" "):
+def tap_to_key(ev, *button_rows, default=" "):
     """Turn a tap into a player command: a button, or `default` (pause) elsewhere."""
-    if isinstance(key, tuple) and key[0] == "tap":
-        return buttons.hit(key[1], key[2]) or default
-    return key
+    if isinstance(ev, tuple) and ev[0] == "tap":
+        for buttons in button_rows:
+            key = buttons.hit(ev[1], ev[2])
+            if key:
+                return key
+        return default
+    return ev
+
+
+# ---------- small pictures for lists (album covers, video frames, radio logos)
+
+_thumbs = {}
+_thumbs_pending = set()
+_thumbs_queue = queue.Queue()
+thumbs_ready = threading.Event()
+_thumbs_thread = None
+IMAGE = {"mode": "color"}
+
+
+def _thumb_worker():
+    while True:
+        src, w, h = _thumbs_queue.get()
+        img = None
+        try:
+            if src.startswith(("http://", "https://")):
+                req = urllib.request.Request(src, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    img = load_image(w, h, data=r.read(3_000_000))
+            else:
+                is_video = os.path.splitext(src)[1].lower() in VIDEO_EXT
+                img = load_image(w, h, path=src, seek=1.0 if is_video else None)
+                if img is None and is_video:
+                    img = load_image(w, h, path=src)
+        except Exception:
+            img = None
+        _thumbs[(src, w, h)] = img or False
+        thumbs_ready.set()
+
+
+def get_thumb(src, w, h):
+    """The picture if it is ready, False if there is none, None while it is loading."""
+    global _thumbs_thread
+    key = (src, w, h)
+    if key in _thumbs:
+        return _thumbs[key]
+    if key not in _thumbs_pending:
+        _thumbs_pending.add(key)
+        if _thumbs_thread is None:
+            _thumbs_thread = threading.Thread(target=_thumb_worker, daemon=True)
+            _thumbs_thread.start()
+        _thumbs_queue.put(key)
+    return None
 
 
 # ====================================================================== pictures
@@ -347,9 +431,11 @@ def draw_rgb(buf, w, h, top=1, left=1, mode="color"):
     sys.stdout.write("".join(out))
 
 
-def load_image(w, h, path=None, data=None):
+def load_image(w, h, path=None, data=None, seek=None):
     """Decode a picture (file, or bytes like a JPEG) into RGB24 of size w x h."""
     cmd = ["ffmpeg", "-loglevel", "quiet"]
+    if seek:
+        cmd += ["-ss", str(seek)]
     if path:
         cmd += ["-i", path, "-map", "0:v:0"]
     else:
@@ -488,10 +574,6 @@ def probe(path):
 
 # ====================================================================== video
 
-FILE_BUTTONS = [("|<", "p"), ("<<", "left"), (">||", " ", 29), (">>", "right"), (">|", "n"),
-                ("-", "-", 24), ("+", "+", 24), ("X", "q", 88)]
-
-
 class VideoPlayer:
     def __init__(self, path, info, opts, audio, header):
         self.path, self.info, self.opts, self.audio, self.header = path, info, opts, audio, header
@@ -503,16 +585,25 @@ class VideoPlayer:
         if opts.width:
             cols = min(cols, opts.width)
         vw, vh = info["width"], info["height"]
-        scale = min(cols / vw, max(2, rows - 5) * 2 / vh)
+        scale = min(cols / vw, max(2, rows - 7) * 2 / vh)
         self.w = max(2, int(vw * scale))
         self.h = max(2, int(vh * scale))
         if self.mode == "ascii":
             self.h //= 2                          # one char per pixel, cells are tall
         self.h -= self.h % 2
         self.left = max(1, (self.cols - self.w) // 2 + 1)
-        self.buttons = Buttons(FILE_BUTTONS)
+        self.buttons = Buttons([("|◀", "p"), ("◀◀", "left"),
+                                (lambda: " ▶ " if self.paused else "❚❚", " "),
+                                ("▶▶", "right"), ("▶|", "n"), ("−", "-"), ("+", "+"), ("✕", "q")], gap=2)
+        self.wave = None
         self.video = None
         self.paused = False
+        self.bar_x, self.bar_w = 3, max(4, self.cols - 4)
+        if info["has_audio"]:
+            threading.Thread(target=self._load_wave, daemon=True).start()
+
+    def _load_wave(self):
+        self.wave = waveform(self.path, self.bar_w)
 
     def start(self, t):
         self.stop()
@@ -529,7 +620,6 @@ class VideoPlayer:
         self.frame_index = 0
         self.paused = False
         sys.stdout.write(CSI + "2J")
-        self.buttons.draw(self.rows - 2, self.cols)
 
     def stop(self):
         if self.video and self.video.poll() is None:
@@ -563,10 +653,18 @@ class VideoPlayer:
         sys.stdout.write("".join(out))
 
     def status(self, t):
-        cols = self.cols
-        put(self.rows - 4, fit(self.header + self.info["title"], cols), CSI + "1m")
-        put(self.rows - 3, progress_line(t, self.duration, cols - 1, self.paused))
+        cols, rows = self.cols, self.rows
+        put(rows - 5, center(self.header + self.info["title"], cols - 1), WHITE)
+        frac = t / self.duration if self.duration else 0
+        sys.stdout.write(f"{CSI}{rows - 4};1H{CSI}2K{CSI}{rows - 4};{self.bar_x}H" +
+                         seek_bar(frac, self.bar_w, self.wave))
+        put(rows - 3, time_row(t, self.duration, cols))
+        self.buttons.draw(rows - 1, cols, active=" ")
         sys.stdout.flush()
+
+    def seek_from_tap(self, x):
+        frac = (x - self.bar_x) / max(1, self.bar_w - 1)
+        self.start(max(0.0, min(1.0, frac)) * self.duration)
 
     def run(self):
         """Play until the end or a key; returns 'end', 'next', 'prev' or 'quit'."""
@@ -575,8 +673,13 @@ class VideoPlayer:
         self.start(0.0)
         try:
             while True:
-                key = tap_to_key(read_key(0.1 if self.paused else 0), self.buttons)
+                ev = read_key(0.1 if self.paused else 0)
                 now = self.position + self.frame_index * frame_time
+                if isinstance(ev, tuple) and ev[0] == "tap" and abs(ev[2] - (self.rows - 4)) <= 1 \
+                        and self.duration:
+                    self.seek_from_tap(ev[1])        # tap on the bar = jump there
+                    continue
+                key = tap_to_key(ev, self.buttons)
                 if key in ("q", "n", "p"):
                     return {"q": "quit", "n": "next", "p": "prev"}[key]
                 if key == " ":
@@ -645,11 +748,7 @@ class Spectrum:
 def bar_color(t, mode):
     if mode != "color":
         return ""
-    if t < 0.5:     # green -> yellow
-        r, g, b = int(40 + 430 * t), 220, int(120 - 200 * t)
-    else:           # yellow -> red
-        r, g, b = 255, int(220 - 300 * (t - 0.5)), 30
-    return f"{CSI}38;2;{min(r, 255)};{max(g, 0)};{max(b, 0)}m"
+    return f"{CSI}38;5;{243 + int(t * 12)}m"      # grey at the bottom, white on top
 
 
 def draw_bars(levels, top, height, cols, mode):
@@ -672,12 +771,9 @@ def draw_bars(levels, top, height, cols, mode):
     sys.stdout.write("".join(out))
 
 
-RADIO_BUTTONS = [("|<", "p"), (">||", " ", 29), (">|", "n"), ("-", "-", 24), ("+", "+", 24),
-                 ("★", "f", 130), ("X", "q", 88)]
-
-
 class MusicPlayer:
-    """Plays a song file or a radio stream with a dancing equalizer."""
+    """'Now playing' screen for a song file or a radio stream:
+    big pixel cover, title, equalizer, waveform you can tap to seek, symbol buttons."""
     RATE = 8000
     FPS = 20
     WINDOW = 256
@@ -686,15 +782,24 @@ class MusicPlayer:
                  duration=0.0, live=False, cover=False, station=None):
         self.src, self.opts, self.audio, self.header = src, opts, audio, header
         self.title, self.subtitle, self.duration, self.live = title, subtitle, duration, live
-        self.cover = cover
         self.station = station
+        self.art_src = src if cover else (station or {}).get("favicon") or None
         self.viz = None
         self.paused = False
         self.window = [0.0] * self.WINDOW
         self.now_playing = None
         self.last_title = 0.0
         self.flash = ("", 0.0)
-        self.buttons = Buttons(RADIO_BUTTONS if live else FILE_BUTTONS)
+        self.wave = None
+        play = (lambda: " ▶ " if self.paused else "❚❚", " ")
+        if live:
+            self.buttons = Buttons([("|◀", "p"), play, ("▶|", "n")], gap=4)
+        else:
+            self.buttons = Buttons([("|◀", "p"), ("◀◀", "left"), play, ("▶▶", "right"), ("▶|", "n")])
+        extra = [("−", "-"), (lambda: f"громкость {self.audio.volume}%", "noop"), ("+", "+")]
+        if station:
+            extra.append((lambda: "★" if is_favorite(self.station) else "☆", "f"))
+        self.extra = Buttons(extra, gap=2)
 
     def start(self, t=0.0):
         self.stop()
@@ -717,27 +822,52 @@ class MusicPlayer:
         self.viz = None
         self.audio.stop()
 
+    def _load_wave(self):
+        self.wave = waveform(self.src, self.bar_w)
+
     def layout(self):
         cols, rows = term_size()
         if self.opts.width:
             cols = min(cols, self.opts.width)
         self.cols, self.rows = cols, rows
+        self.bar_x, self.bar_w = 3, max(4, cols - 4)
+        free = rows - 14                      # rows left for the cover + equalizer
         self.art = None
-        art_rows = (rows - 14) // 2
-        if self.cover and art_rows >= 5:
-            side = min(cols, art_rows * 2)
+        if self.art_src and free >= 10:
+            side = min(cols - 4, (free - 4) * 2)
             side -= side % 2
-            pixels = load_image(side, side, path=self.src)
-            if pixels:
-                self.art = (pixels, side, (cols - side) // 2 + 1)
-        self.text_top = (self.art[1] // 2 + 2) if self.art else 2
-        self.bars_top = self.text_top + 3
-        self.bars_h = max(3, rows - self.bars_top - 5)
+            if side >= 8:
+                if self.art_src.startswith(("http://", "https://")):
+                    pixels = get_thumb(self.art_src, side, side)
+                    if pixels is None:            # not downloaded yet: wait a moment
+                        deadline = time.monotonic() + 4
+                        while pixels is None and time.monotonic() < deadline:
+                            time.sleep(0.1)
+                            pixels = get_thumb(self.art_src, side, side)
+                else:
+                    pixels = load_image(side, side, path=self.art_src)
+                if pixels:
+                    self.art = (pixels, side, (cols - side) // 2 + 1)
+        y = 3
+        if self.art:
+            y += self.art[1] // 2 + 1
+            self.eq_h = 3
+        else:
+            self.eq_h = max(3, free)
+        self.title_y = y
+        self.eq_top = y + 3
+        y = self.eq_top + self.eq_h + 1
+        self.wave_y, self.time_y = y, y + 1
+        self.btn_y = y + 3
+        self.extra_y = min(rows, y + 5)
         self.spectrum = Spectrum(max(8, min(32, cols // 2)), self.RATE)
         sys.stdout.write(CSI + "2J")
+        right = self.header.strip() or ("радио" if self.live else "")
+        put(1, f" ‹ назад{' ' * max(1, cols - 10 - disp_width(right))}{right}", DIM)
         if self.art:
-            draw_rgb(self.art[0], self.art[1], self.art[1], top=1, left=self.art[2], mode=self.opts.mode)
-        self.buttons.draw(rows - 2, cols)
+            draw_rgb(self.art[0], self.art[1], self.art[1], top=3, left=self.art[2], mode=self.opts.mode)
+        if not self.live and self.duration and self.wave is None:
+            threading.Thread(target=self._load_wave, daemon=True).start()
 
     def draw(self, levels):
         if self.live and time.monotonic() - self.last_title > 2:
@@ -746,20 +876,27 @@ class MusicPlayer:
             if live_title and live_title != self.src:
                 self.now_playing = live_title
         cols = self.cols
-        star = "★ " if self.station and is_favorite(self.station) else ""
-        put(self.text_top, fit(star + self.header + self.title, cols), CSI + "1m")
-        sub = "♪ " + self.now_playing if self.now_playing else self.subtitle
-        put(self.text_top + 1, fit(sub, cols), CSI + "2m")
-        draw_bars(levels, self.bars_top, self.bars_h, cols, self.opts.mode)
-        if time.monotonic() < self.flash[1]:
-            put(self.rows - 3, fit(self.flash[0], cols), CSI + "33m")
-        elif self.live:
-            icon = "⏸ пауза" if self.paused else f"{CSI}31m●{CSI}0m В ЭФИРЕ"
-            put(self.rows - 3, f"{icon}  {fmt_time(time.monotonic() - self.clock_start)}"
-                               f"  громкость {self.audio.volume}%")
+        put(self.title_y, center(self.title, cols - 1), WHITE)
+        put(self.title_y + 1, center(self.now_playing or self.subtitle, cols - 1), DIM)
+        draw_bars(levels, self.eq_top, self.eq_h, cols, self.opts.mode)
+        if self.live:
+            elapsed = fmt_time(time.monotonic() - self.clock_start)
+            state = "❚❚ пауза" if self.paused else "● в эфире"
+            put(self.wave_y, center(f"{state}  ·  {elapsed}", cols - 1), GREY)
         else:
             t = self.position + self.frames / self.FPS
-            put(self.rows - 3, progress_line(t, self.duration, cols - 1, self.paused))
+            frac = t / self.duration if self.duration else 0
+            sys.stdout.write(f"{CSI}{self.wave_y};1H{CSI}2K{CSI}{self.wave_y};{self.bar_x}H" +
+                             seek_bar(frac, self.bar_w, self.wave))
+            put(self.time_y, time_row(t, self.duration, cols))
+        if time.monotonic() < self.flash[1]:
+            put(self.time_y if self.live else self.time_y + 1, center(self.flash[0], cols - 1), GREY)
+        elif self.live:
+            put(self.time_y, "")
+        else:
+            put(self.time_y + 1, "")
+        self.buttons.draw(self.btn_y, cols, active=" ")
+        self.extra.draw(self.extra_y, cols)
         sys.stdout.flush()
 
     def feed(self, chunk):
@@ -776,12 +913,21 @@ class MusicPlayer:
         self.start(0.0)
         try:
             while True:
-                key = tap_to_key(read_key(0), self.buttons)
+                ev = read_key(0)
+                if isinstance(ev, tuple) and ev[0] == "tap":
+                    x, y = ev[1], ev[2]
+                    if y <= 2 and x <= 12:
+                        return "quit"                 # "‹ назад" in the corner
+                    if not self.live and self.duration and abs(y - self.wave_y) <= 1:
+                        frac = (x - self.bar_x) / max(1, self.bar_w - 1)
+                        self.start(max(0.0, min(1.0, frac)) * self.duration)   # tap to seek
+                        continue
+                key = tap_to_key(ev, self.buttons, self.extra)
                 if key in ("q", "n", "p"):
                     return {"q": "quit", "n": "next", "p": "prev"}[key]
                 if key == "f" and self.station:
                     added = toggle_favorite(self.station)
-                    self.flash = ("★ Добавлено в избранное" if added else "Убрано из избранного",
+                    self.flash = ("★ добавлено в избранное" if added else "убрано из избранного",
                                   time.monotonic() + 2)
                 if key == " ":
                     self.paused = not self.paused
@@ -795,7 +941,6 @@ class MusicPlayer:
                         self.clock_start += time.monotonic() - self.pause_started
                 if key in ("+", "up", "-", "down"):
                     self.audio.change_volume(10 if key in ("+", "up") else -10)
-                    self.flash = (f"Громкость {self.audio.volume}%", time.monotonic() + 1.5)
                 if key in ("left", "right") and not self.live and self.duration:
                     t = self.position + self.frames / self.FPS
                     self.start(t + (-10 if key == "left" else 10))
@@ -965,7 +1110,7 @@ def toggle_favorite(station):
     added = len(rest) == len(favs)
     if added:
         rest.append({k: station.get(k, "") for k in
-                     ("name", "url_resolved", "country", "tags", "bitrate")})
+                     ("name", "url_resolved", "country", "tags", "bitrate", "favicon")})
     save_json("favorites.json", rest)
     return added
 
@@ -1143,27 +1288,30 @@ class Spotify:
         return 401, None
 
 
-SPOTIFY_BUTTONS = [("|<", "p"), (">||", " ", 29), (">|", "n"), ("-", "-", 24), ("+", "+", 24),
-                   ("MIX", "s", 97), ("X", "q", 88)]
-
-
 class SpotifyRemote:
-    """Full-screen remote: cover art, track, progress, and buttons."""
+    """'Now playing' remote for the Spotify app: pixel cover, track, seek bar, symbol buttons."""
 
     def __init__(self, sp, opts):
         self.sp, self.opts = sp, opts
         self.state = None            # last /me/player answer
         self.state_time = 0.0
-        self.message = "Подключаюсь к Spotify…"
+        self.message = "подключаюсь к spotify…"
         self.art = None
         self.art_for = None
         self.art_side = 0
         self.need_clear = True
-        self.buttons = Buttons(SPOTIFY_BUTTONS)
+        self.buttons = Buttons([("⤮", "s"), ("|◀", "p"),
+                                (lambda: "❚❚" if (self.state or {}).get("is_playing") else " ▶ ", " "),
+                                ("▶|", "n"), ("✕", "q")], gap=4)
+        self.extra = Buttons([("−", "-"), (self._volume_label, "noop"), ("+", "+")], gap=2)
         self.commands = queue.Queue()
         self.lock = threading.Lock()
         self.refresh_soon = threading.Event()
         self.running = True
+
+    def _volume_label(self):
+        vol = ((self.state or {}).get("device") or {}).get("volume_percent")
+        return f"громкость {vol}%" if vol is not None else "громкость"
 
     def worker(self):
         """Background thread: talks to Spotify so the screen never freezes."""
@@ -1189,14 +1337,14 @@ class SpotifyRemote:
                                 self.message = ""
                         elif code == 204:
                             self.state = None
-                            self.message = "Ничего не играет. Открой Spotify и включи любую песню."
+                            self.message = "ничего не играет. открой spotify и включи любую песню."
                         else:
                             self.handle_error(code, body)
                     next_poll = time.monotonic() + (10 if code == 429 else 1.5)
                     self.update_art()
             except Exception as e:      # no internet etc.: keep trying
                 with self.lock:
-                    self.message = f"Нет связи со Spotify: {e}"
+                    self.message = f"нет связи со spotify: {e}"
                 next_poll = time.monotonic() + 3
 
     def handle_error(self, code, body):
@@ -1207,21 +1355,21 @@ class SpotifyRemote:
             reason = body["error"].get("reason") or body["error"].get("message", "")
         text = reason.lower()
         if code == 404 or reason == "NO_ACTIVE_DEVICE":
-            self.message = "Нет активного устройства: открой Spotify и включи песню."
+            self.message = "нет активного устройства: открой spotify и включи песню."
         elif "registered" in text or "not approved" in text:
-            self.message = ("Аккаунт не добавлен в приложение: dashboard → termplay → "
-                            "User Management → добавь свой email.")
+            self.message = ("аккаунт не добавлен в приложение: dashboard → termplay → "
+                            "user management → добавь свой email.")
         elif "owner" in text and "premium" in text:
-            self.message = ("Spotify пока не видит Premium у создателя приложения. "
-                            "Это может обновляться несколько часов.")
+            self.message = ("spotify пока не видит premium у создателя приложения. "
+                            "это может обновляться несколько часов.")
         elif reason == "PREMIUM_REQUIRED":
-            self.message = "Spotify говорит: для этого нужен Premium на аккаунте, где играет музыка."
+            self.message = "spotify говорит: для этого нужен premium на аккаунте, где играет музыка."
         elif code == 403:
-            self.message = f"Spotify запретил действие: {reason or 'без объяснения'}"
+            self.message = f"spotify запретил действие: {reason or 'без объяснения'}"
         elif code == 429:
-            self.message = "Слишком много запросов, подожди немного…"
+            self.message = "слишком много запросов, подожди немного…"
         else:
-            self.message = f"Ошибка Spotify {code} {reason}"
+            self.message = f"ошибка spotify {code} {reason}"
 
     def update_art(self):
         item = (self.state or {}).get("item") or {}
@@ -1248,50 +1396,59 @@ class SpotifyRemote:
         if self.opts.width:
             cols = min(cols, self.opts.width)
         self.cols, self.rows = cols, rows
-        side = min(cols, max(0, (rows - 12) * 2))
+        side = min(cols - 4, max(0, (rows - 16) * 2))
         self.art_side = side - side % 2
+        self.bar_x, self.bar_w = 3, max(4, cols - 4)
         with self.lock:
             self.need_clear = True
+
+    def progress(self):
+        """(seconds played, song length) right now, guessing between server updates."""
+        st = self.state or {}
+        item = st.get("item") or {}
+        duration = (item.get("duration_ms") or 0) / 1000
+        played = (st.get("progress_ms") or 0) / 1000
+        if st.get("is_playing"):
+            played += time.monotonic() - self.state_time
+        return min(played, duration), duration
 
     def draw(self):
         with self.lock:
             st, art, msg = self.state, self.art, self.message
-            age = time.monotonic() - self.state_time
             clear, self.need_clear = self.need_clear, False
+            played, duration = self.progress()
         cols, rows = self.cols, self.rows
+        top = 3 + (self.art_side // 2 + 1 if art else 0)
+        self.wave_y = top + 4
         if clear:
             sys.stdout.write(CSI + "2J")
+            put(1, f" ‹ назад{' ' * max(1, cols - 17)}spotify", DIM)
             if art:
-                draw_rgb(art, self.art_side, self.art_side, top=1,
+                draw_rgb(art, self.art_side, self.art_side, top=3,
                          left=(cols - self.art_side) // 2 + 1, mode=self.opts.mode)
-            self.buttons.draw(rows - 2, cols)
-        top = self.art_side // 2 + 2 if art else 2
         if st and st.get("item"):
             item = st["item"]
             artists = ", ".join(a["name"] for a in item.get("artists", [])) or \
                 (item.get("show") or {}).get("name", "")
             album = (item.get("album") or {}).get("name", "")
-            playing = st.get("is_playing")
-            duration = (item.get("duration_ms") or 0) / 1000
-            progress = (st.get("progress_ms") or 0) / 1000 + (age if playing else 0)
-            put(top, fit(item.get("name", ""), cols), CSI + "1m")
-            put(top + 1, fit(artists, cols))
-            put(top + 2, fit(album, cols), CSI + "2m")
-            put(top + 4, progress_line(min(progress, duration), duration, cols - 1, not playing, 78))
-            dev = st.get("device") or {}
-            extras = [f"📱 {dev.get('name', '?')}"]
-            if dev.get("volume_percent") is not None:
-                extras.append(f"громкость {dev['volume_percent']}%")
-            if st.get("shuffle_state"):
-                extras.append("🔀 перемешано")
-            put(top + 5, fit("  ".join(extras), cols), CSI + "2m")
-            if playing and progress >= duration > 0:
+            put(top, center(item.get("name", ""), cols - 1), WHITE)
+            put(top + 1, center(artists, cols - 1), GREY)
+            put(top + 2, center(album, cols - 1), DARK)
+            frac = played / duration if duration else 0
+            sys.stdout.write(f"{CSI}{self.wave_y};1H{CSI}2K{CSI}{self.wave_y};{self.bar_x}H" +
+                             seek_bar(frac, self.bar_w))
+            put(self.wave_y + 1, time_row(played, duration, cols))
+            if st.get("is_playing") and duration and played >= duration:
                 self.refresh_soon.set()            # song ended: ask what's next
         else:
-            for r in range(top, top + 6):
+            for r in range(top, top + 3):
                 put(r, "")
-            put(top, "Spotify", CSI + "1;32m")
-        put(rows - 3, fit(msg, cols), CSI + "33m")
+            put(top, center("spotify", cols - 1), WHITE)
+        shuffle_on = (st or {}).get("shuffle_state")
+        self.buttons.items[0] = ("⤮" + ("•" if shuffle_on else ""), "s")
+        self.buttons.draw(self.wave_y + 3, cols, active=" ")
+        self.extra.draw(self.wave_y + 5, cols)
+        put(rows, center(msg, cols - 1) if msg else "", DIM)
         sys.stdout.flush()
 
     def volume(self, delta):
@@ -1299,14 +1456,25 @@ class SpotifyRemote:
             dev = (self.state or {}).get("device") or {}
             vol = dev.get("volume_percent")
             if vol is None:
-                self.message = "Это устройство не даёт менять громкость отсюда."
+                self.message = "это устройство не даёт менять громкость отсюда."
                 return
             vol = max(0, min(100, vol + delta))
             dev["volume_percent"] = vol
         self.commands.put(("PUT", "/me/player/volume", {"volume_percent": vol}))
 
+    def seek(self, frac):
+        with self.lock:
+            _, duration = self.progress()
+            if not self.state or not duration:
+                return
+            ms = int(max(0.0, min(1.0, frac)) * duration * 1000)
+            self.state["progress_ms"] = ms                 # move the bar right away
+            self.state_time = time.monotonic()
+        self.commands.put(("PUT", "/me/player/seek", {"position_ms": ms}))
+
     def run(self):
         self.layout()
+        self.wave_y = 7
         threading.Thread(target=self.worker, daemon=True).start()
         last_size = term_size()
         with fullscreen():
@@ -1318,7 +1486,15 @@ class SpotifyRemote:
                         self.art_for = None
                         self.refresh_soon.set()
                     self.draw()
-                    key = tap_to_key(read_key(0.25), self.buttons, default=None)
+                    ev = read_key(0.25)
+                    if isinstance(ev, tuple) and ev[0] == "tap":
+                        x, y = ev[1], ev[2]
+                        if y <= 2 and x <= 12:
+                            break                                   # "‹ назад"
+                        if abs(y - self.wave_y) <= 1:
+                            self.seek((x - self.bar_x) / max(1, self.bar_w - 1))   # tap to seek
+                            continue
+                    key = tap_to_key(ev, self.buttons, self.extra, default=None)
                     if key == "q":
                         break
                     if key == " ":
@@ -1331,10 +1507,14 @@ class SpotifyRemote:
                                 self.state_time = now
                                 self.state["is_playing"] = not playing
                         self.commands.put(("PUT", "/me/player/pause" if playing else "/me/player/play"))
-                    elif key in ("n", "right"):
+                    elif key == "n":
                         self.commands.put(("POST", "/me/player/next"))
-                    elif key in ("p", "left"):
+                    elif key == "p":
                         self.commands.put(("POST", "/me/player/previous"))
+                    elif key in ("left", "right"):
+                        played, duration = self.progress()
+                        if duration:
+                            self.seek((played + (-10 if key == "left" else 10)) / duration)
                     elif key in ("+", "up"):
                         self.volume(10)
                     elif key in ("-", "down"):
@@ -1365,7 +1545,7 @@ def run_spotify(opts):
 
 # ====================================================================== menus (the interface)
 
-MENU_BUTTONS = [("< Назад", "esc", 238), ("▲", "up"), ("▼", "down"), ("OK", "enter", 25)]
+MENU_BUTTONS = [("‹ назад", "esc"), ("▲", "up"), ("▼", "down"), ("ok ›", "enter")]
 
 # tiny pixel font for the logo (3x5, M is 5 wide)
 _FONT = {
@@ -1374,11 +1554,11 @@ _FONT = {
     "P": ["##.", "#.#", "##.", "#..", "#.."], "L": ["#..", "#..", "#..", "#..", "###"],
     "A": [".#.", "#.#", "###", "#.#", "#.#"], "Y": ["#.#", "#.#", ".#.", ".#.", ".#."],
 }
-_GRADIENT = [201, 200, 199, 163, 135, 99, 63, 69, 75, 81, 87, 51]
+_GRADIENT = [255, 255, 254, 253, 252, 251, 250, 249, 248, 247]
 
 
 def draw_logo(word, top, cols):
-    """Big gradient title made of half blocks. Returns rows used (0 if too narrow)."""
+    """Big title made of half blocks, white fading to grey. Returns rows used."""
     columns = []
     for i, ch in enumerate(word):
         glyph = _FONT[ch]
@@ -1388,7 +1568,7 @@ def draw_logo(word, top, cols):
             columns.append([False] * 6)
     width = len(columns)
     if cols < width + 2:
-        put(top, word, CSI + "1;38;5;81m")
+        put(top, center(word.lower(), cols - 1), WHITE)
         return 1
     left = (cols - width) // 2 + 1
     for r in range(3):
@@ -1396,75 +1576,88 @@ def draw_logo(word, top, cols):
         for x, col in enumerate(columns):
             a, b = col[r * 2], col[r * 2 + 1]
             ch = "█" if a and b else "▀" if a else "▄" if b else " "
-            colour = _GRADIENT[x * len(_GRADIENT) // width]
-            line.append(f"{CSI}38;5;{colour}m{ch}")
+            line.append(f"{CSI}38;5;{_GRADIENT[x * len(_GRADIENT) // width]}m{ch}")
         sys.stdout.write("".join(line) + CSI + "0m")
     return 3
 
 
+THUMB_W, THUMB_H = 4, 4        # 4 cells wide x 2 rows tall = a little square picture
+
+
 def menu(title, items, selected=0, subtitle="", logo=False):
-    """Scrollable list. items = [(label, hint)] or [(label, hint, colour)].
+    """Minimal black-and-white list. items = [(label, hint)] or [(label, hint, picture)],
+    where picture is a file path or a link to an image (shown in pixels next to the item).
     Returns the chosen index, or None for back. Arrows + Enter, wheel, or a tap."""
     if not items:
         return None
     selected = max(0, min(selected, len(items) - 1))
-    buttons = Buttons(MENU_BUTTONS)
+    buttons = Buttons(MENU_BUTTONS, gap=3)
     offset = 0
-    dirty = True
+    dirty = clear = True
     size = None
     hit_rows = {}
+    has_pics = any(len(it) > 2 and it[2] for it in items)
     while True:
         if term_size() != size:
             size = term_size()
+            dirty = clear = True
+        if thumbs_ready.is_set():
+            thumbs_ready.clear()
             dirty = True
         cols, rows = size
-        item_h = 2 if rows >= 24 else 1          # two lines per item: easier to tap
+        item_h = 2 if rows >= 20 else 1          # two lines per item: easier to tap
         show_logo = logo and rows >= 26
-        list_top = (8 if show_logo else 4) if subtitle or show_logo else 3
-        visible = max(1, (rows - list_top - 4) // item_h)
+        list_top = 9 if show_logo else 5
+        visible = max(1, (rows - list_top - 3) // item_h)
         if selected < offset:
             offset = selected
         elif selected >= offset + visible:
             offset = selected - visible + 1
         if dirty:
             dirty = False
-            sys.stdout.write(CSI + "2J")
+            if clear:
+                clear = False
+                sys.stdout.write(CSI + "2J")
             if show_logo:
                 draw_logo("TERMPLAY", 2, cols)
-                put(6, fit(subtitle, cols).center(cols - 1), CSI + "38;5;245m")
+                put(6, center(subtitle, cols - 1), DIM)
+                put(7, center("─" * min(30, cols - 4), cols - 1), DARK)
             else:
-                # title bar across the whole width
-                put(1, fit(" " + title, cols - 1).ljust(cols - 1), CSI + "48;5;236;1;38;5;81m")
-                if subtitle:
-                    put(2, fit(" " + subtitle, cols), CSI + "38;5;245m")
+                put(1, " " + fit(title, cols - 2), WHITE)
+                put(2, " " + fit(subtitle, cols - 2), DIM)
+                put(3, " " + "─" * (cols - 2), DARK)
             hit_rows = {}
+            text_x = 3 + (THUMB_W + 2 if has_pics and item_h == 2 else 0)
+            width = cols - text_x
             for n in range(visible):
                 idx = offset + n
                 row = list_top + n * item_h
                 if idx >= len(items):
-                    break
+                    for r in range(row, row + item_h):
+                        put(r, "")
+                    continue
                 label, hint = items[idx][0], items[idx][1]
-                colour = items[idx][2] if len(items[idx]) > 2 else 81
-                width = cols - 2
-                if idx == selected:
-                    bar = f"{CSI}38;5;{colour}m▌{CSI}48;5;236m"
-                    put(row, bar + f"{CSI}1;38;5;255m" + pad(" " + label, width), "")
-                    if item_h == 2:
-                        put(row + 1, bar + f"{CSI}38;5;{colour}m" + pad("    " + (hint or ""), width), "")
-                else:
-                    put(row, " " + fit(" " + label, width), CSI + "38;5;252m")
-                    if item_h == 2:
-                        put(row + 1, " " + fit("    " + (hint or ""), width), CSI + "38;5;242m")
+                pic = items[idx][2] if len(items[idx]) > 2 else None
+                chosen = idx == selected
+                mark = f"{WHITE}›" if chosen else " "
+                put(row, f"{CSI}{row};{text_x}H" + (WHITE if chosen else GREY) + fit(label, width))
+                sys.stdout.write(f"{CSI}{row};1H{mark}{CSI}0m")
+                if item_h == 2:
+                    put(row + 1, f"{CSI}{row + 1};{text_x}H" + (GREY if chosen else DARK) + fit(hint or "", width))
+                    if has_pics and pic:
+                        img = get_thumb(pic, THUMB_W, THUMB_H)
+                        if img:
+                            draw_rgb(img, THUMB_W, THUMB_H, top=row, left=3, mode=IMAGE["mode"])
+                        else:
+                            sys.stdout.write(f"{CSI}{row};3H{DARK}┌──┐{CSI}{row + 1};3H└──┘{CSI}0m")
                 for r in range(row, row + item_h):
                     hit_rows[r] = idx
-            if offset > 0:
-                sys.stdout.write(f"{CSI}{list_top - 1};{cols - 2}H{CSI}38;5;245m▲{CSI}0m")
-            if offset + visible < len(items):
-                sys.stdout.write(f"{CSI}{rows - 4};{cols - 2}H{CSI}38;5;245m▼{CSI}0m")
-            buttons.draw(rows - 2, cols)
+            put(list_top - 1, f"{CSI}{list_top - 1};{cols - 2}H{DIM}▲" if offset > 0 else "")
+            put(rows - 2, f"{CSI}{rows - 2};{cols - 2}H{DIM}▼" if offset + visible < len(items) else "")
+            buttons.draw(rows, cols)
             sys.stdout.flush()
 
-        ev = read_event(0.5)
+        ev = read_event(0.3)
         if ev is None:
             continue
         if isinstance(ev, tuple) and ev[0] == "tap":
@@ -1566,7 +1759,7 @@ def browse(start, opts):
         try:
             entries = sorted(os.scandir(path), key=lambda e: e.name.lower())
         except OSError as e:
-            show_message(f"Не открывается папка:\n{short_path(path)}\n{e}")
+            show_message(f"не открывается папка:\n{short_path(path)}\n{e}")
             parent = os.path.dirname(path)
             if parent == path:
                 return
@@ -1578,30 +1771,30 @@ def browse(start, opts):
         items, actions = [], []
         parent = os.path.dirname(path)
         if parent != path:
-            items.append(("⬆  Наверх", short_path(parent)))
+            items.append(("↑  наверх", short_path(parent)))
             actions.append(("dir", parent))
         if files:
-            items.append(("▶  Играть всё по порядку", f"{len(files)} файлов"))
+            items.append(("▶  играть всё", f"{len(files)} файлов по порядку"))
             actions.append(("all", False))
-            items.append(("🔀 Играть всё вперемешку", ""))
+            items.append(("⤮  вперемешку", "в случайном порядке"))
             actions.append(("all", True))
         for d in dirs:
-            items.append(("📁 " + d.name, "папка"))
+            items.append(("▸  " + d.name, "папка"))
             actions.append(("dir", d.path))
         for n, f in enumerate(files):
-            icon = "🎬" if os.path.splitext(f.name)[1].lower() in VIDEO_EXT else "🎵"
+            kind = "видео" if os.path.splitext(f.name)[1].lower() in VIDEO_EXT else "♪ музыка"
             try:
                 size = human_size(f.stat().st_size)
             except OSError:
                 size = ""
-            items.append((f"{icon} {f.name}", size))
+            items.append((os.path.splitext(f.name)[0], f"{kind} · {size}", f.path))
             actions.append(("file", n))
         if not dirs and not files:
-            items.append(("(здесь нет видео и музыки)", "нажми «Назад»"))
+            items.append(("здесь пусто", "нет видео и музыки"))
             actions.append(("none", None))
 
-        choice = menu("📂 " + short_path(path), items, remembered.get(path, 0),
-                      "Выбери файл или папку")
+        choice = menu(short_path(path), items, remembered.get(path, 0),
+                      f"{len(dirs)} папок · {len(files)} файлов")
         if choice is None:
             return
         remembered[path] = choice
@@ -1618,34 +1811,34 @@ def browse(start, opts):
 
 
 RADIO_GENRES = [
-    ("🔥 Популярное", "", ""),
-    ("🎤 Поп", "pop", ""),
-    ("🎸 Рок", "rock", ""),
-    ("🖤 Пост-панк", "post-punk", ""),
-    ("🎸 Русский рок", "rock", "RU"),
-    ("🖤 Русский пост-панк", "post-punk", "RU"),
-    ("🎤 Русские хиты", "pop", "RU"),
-    ("🌙 Darkwave / Coldwave", "darkwave", ""),
-    ("🌊 New Wave", "new wave", ""),
-    ("☕ Lo-fi", "lofi", ""),
-    ("🎷 Джаз", "jazz", ""),
-    ("🎧 Хип-хоп", "hip-hop", ""),
-    ("⚡ Электроника", "electronic", ""),
-    ("💃 Танцевальная", "dance", ""),
-    ("😌 Чилаут", "chillout", ""),
-    ("🤘 Метал", "metal", ""),
-    ("🌿 Инди", "indie", ""),
-    ("🎻 Классика", "classical", ""),
-    ("📰 Новости", "news", ""),
+    ("популярное", "", ""),
+    ("поп", "pop", ""),
+    ("рок", "rock", ""),
+    ("пост-панк", "post-punk", ""),
+    ("русский рок", "rock", "RU"),
+    ("русский пост-панк", "post-punk", "RU"),
+    ("русские хиты", "pop", "RU"),
+    ("darkwave / coldwave", "darkwave", ""),
+    ("new wave", "new wave", ""),
+    ("lo-fi", "lofi", ""),
+    ("джаз", "jazz", ""),
+    ("хип-хоп", "hip-hop", ""),
+    ("электроника", "electronic", ""),
+    ("танцевальная", "dance", ""),
+    ("чилаут", "chillout", ""),
+    ("метал", "metal", ""),
+    ("инди", "indie", ""),
+    ("классика", "classical", ""),
+    ("новости", "news", ""),
 ]
 
 
 def pick_and_play_stations(stations, opts, title):
     sel = 0
     while True:
-        items = [(("★ " if is_favorite(s) else "") + (s.get("name") or "?").strip(), station_info(s))
-                 for s in stations]
-        choice = menu(title, items, sel, f"Найдено станций: {len(stations)}")
+        items = [(("★ " if is_favorite(s) else "") + (s.get("name") or "?").strip(), station_info(s),
+                  s.get("favicon") or None) for s in stations]
+        choice = menu(title, items, sel, f"станций: {len(stations)}")
         if choice is None:
             return
         sel = choice
@@ -1656,45 +1849,46 @@ def radio_menu(opts, settings):
     sel = 0
     while True:
         country = settings.get("radio_country", "")
-        items = [("⭐ Избранные станции", f"{len(favorites())} шт."),
-                 ("🔍 Поиск по названию или жанру", "например: Европа, Maximum, synthwave"),
-                 ("🌍 Страна: " + ("только Россия" if country == "RU" else "все страны"),
+        items = [("★  избранное", f"{len(favorites())} станций"),
+                 ("⌕  поиск", "название станции или жанр"),
+                 ("◍  страна: " + ("только россия" if country == "RU" else "все"),
                   "нажми, чтобы переключить")]
-        items += [(label, f"жанр: {tag or 'любой'}" + (" · Россия" if c else "")) for label, tag, c in RADIO_GENRES]
-        choice = menu("📻 Радио", items, sel, "Выбери жанр")
+        items += [("#  " + label, (tag or "всё подряд") + (" · россия" if c else ""))
+                  for label, tag, c in RADIO_GENRES]
+        choice = menu("радио", items, sel, "выбери жанр")
         if choice is None:
             return
         sel = choice
         if choice == 0:
             favs = favorites()
             if not favs:
-                show_message("Пока пусто.\n\nВо время радио нажми ★ (или клавишу f),\n"
+                show_message("пока пусто.\n\nво время радио нажми ☆ (или клавишу f),\n"
                              "чтобы добавить станцию в избранное.")
             else:
-                pick_and_play_stations(favs, opts, "⭐ Избранные станции")
+                pick_and_play_stations(favs, opts, "избранное")
             continue
         if choice == 2:
             settings["radio_country"] = "" if country == "RU" else "RU"
             save_json("settings.json", settings)
             continue
         if choice == 1:
-            words = text_input("🔍 Поиск радио", "Название станции или жанр:")
+            words = text_input("поиск радио", "название станции или жанр:")
             if not words:
                 continue
-            title, tag, cc = f"🔍 {words}", words, country
+            title, tag, cc = f"⌕ {words}", words, country
         else:
             label, tag, cc = RADIO_GENRES[choice - 3]
-            title = "📻 " + label
+            title = label
             cc = cc or country
-        show_message("Ищу станции…", wait=False)
+        show_message("ищу станции…", wait=False)
         try:
             stations = radio_search(tag, cc)
         except RadioError as e:
             show_message(str(e))
             continue
         if not stations:
-            hint = "\nПопробуй выключить фильтр «только Россия»." if cc else ""
-            show_message("Ничего не нашлось 😕" + hint)
+            hint = "\nпопробуй выключить фильтр «только россия»." if cc else ""
+            show_message("ничего не нашлось" + hint)
             continue
         pick_and_play_stations(stations, opts, title)
 
@@ -1718,14 +1912,15 @@ def main_menu(opts):
     with fullscreen():
         while True:
             mode_name = dict(MODES)[opts.mode]
-            items = [("🎬 Видео и музыка", "из папки «Загрузки»", 203),
-                     ("📂 Все папки телефона", "музыка, видео, камера…", 214),
-                     ("📻 Радио", "тысячи станций, жанры, избранное", 141),
-                     ("🟢 Spotify", "пульт для приложения Spotify", 77),
-                     ("🎨 Картинка: " + mode_name, "нажми, чтобы переключить", 81),
-                     ("❓ Как пользоваться", "кнопки и подсказки", 250),
-                     ("✖  Выход", "до встречи!", 244)]
-            choice = menu("▶ termplay", items, sel, "видео · музыка · радио · spotify", logo=True)
+            items = [("♫  видео и музыка", "из папки «загрузки»"),
+                     ("▤  все папки", "музыка, видео, камера…"),
+                     ("◉  радио", "тысячи станций, жанры, избранное"),
+                     ("●  spotify", "пульт для приложения spotify"),
+                     ("◐  картинка: " + mode_name, "нажми, чтобы переключить"),
+                     ("?  как пользоваться", "кнопки и подсказки"),
+                     ("✕  выход", "до встречи")]
+            IMAGE["mode"] = opts.mode
+            choice = menu("termplay", items, sel, "видео · музыка · радио · spotify", logo=True)
             if choice is None or choice == 6:
                 return
             sel = choice
@@ -1745,16 +1940,16 @@ def main_menu(opts):
                     save_json("settings.json", settings)
                 elif choice == 5:
                     show_message(
-                        "В меню: нажимай на пункт пальцем или выбирай стрелками и Enter. "
-                        "Кнопка «< Назад» внизу возвращает назад.\n\n"
-                        "В плеере кнопки внизу:\n"
-                        "|<  >|  предыдущий / следующий\n"
-                        "<<  >>  перемотка на 10 секунд\n"
-                        ">||     пауза\n"
-                        "-  +    громкость\n"
-                        "★       станцию в избранное\n"
-                        "X       выход\n\n"
-                        "Нажатие на картинку тоже ставит паузу.")
+                        "меню: нажимай на пункт пальцем или выбирай стрелками и enter. "
+                        "«‹ назад» внизу или в углу возвращает назад.\n\n"
+                        "в плеере:\n"
+                        "|◀  ▶|   предыдущий / следующий\n"
+                        "◀◀  ▶▶   назад / вперёд на 10 секунд\n"
+                        "❚❚        пауза\n"
+                        "−  +     громкость\n"
+                        "☆        станцию в избранное\n\n"
+                        "перемотка: нажми на волну или полоску\n"
+                        "под названием, и песня перескочит туда.")
             except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
                 if e.code not in (None, 0):
                     show_message(str(e.code))
@@ -1783,6 +1978,7 @@ def main():
     opts = ap.parse_args()
     opts.mode_default = opts.mode is None
     opts.mode = opts.mode or "color"
+    IMAGE["mode"] = opts.mode
 
     if opts.spotify or opts.spotify_logout:
         try:
