@@ -976,7 +976,11 @@ def load_image(w, h, path=None, data=None, seek=None):
 # ====================================================================== sound output
 
 class AudioOut:
-    """Plays sound through mpv (preferred, controllable) or ffplay."""
+    """Plays sound through mpv (preferred, controllable) or ffplay.
+
+    mpv stays open between songs (it just loads the next one), seeks inside the song it
+    is already playing, and can load the next song in advance — so switching is quick and
+    seeking never interrupts the sound."""
 
     def __init__(self, enabled=True):
         self.kind = None
@@ -986,25 +990,73 @@ class AudioOut:
         self.sock = os.path.join(tempfile.gettempdir(), f"termplay-{os.getpid()}.sock")
         self.volume = 100
         self.paused = False
+        self.preloaded = None
+        self.started_at = 0.0
+
+    def _spawn_mpv(self):
+        try:
+            os.remove(self.sock)
+        except OSError:
+            pass
+        cmd = ["mpv", "--no-video", "--really-quiet", "--no-terminal", "--idle=yes",
+               "--keep-open=always",                    # stop at the end of a song (termplay picks the next)
+               "--prefetch-playlist=yes",               # load the song that comes next in advance
+               f"--volume={self.volume}", f"--input-ipc-server={self.sock}",
+               "--cache=yes", "--cache-secs=60", "--demuxer-readahead-secs=30", "--audio-buffer=0.5"]
+        self.proc = subprocess.Popen(cmd, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and not os.path.exists(self.sock):
+            time.sleep(0.02)
 
     def start(self, src, t=0.0):
-        self.stop()
         self.paused = False
+        self.started_at = time.monotonic()
         if not self.kind:
             return
-        if self.kind == "mpv":
-            cmd = ["mpv", "--no-video", "--really-quiet", "--no-terminal",
-                   f"--volume={self.volume}", f"--input-ipc-server={self.sock}",
-                   "--cache=yes", "--cache-secs=60", "--demuxer-readahead-secs=30",
-                   "--audio-buffer=1", "--cache-pause-initial=yes", "--cache-pause-wait=3"]
-            if t > 0:
-                cmd.append(f"--start={t:.2f}")
-        else:
-            cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                   "-volume", str(min(100, self.volume))]
+        if self.kind == "ffplay":
+            self.stop()
+            cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", str(min(100, self.volume))]
             if t > 0:
                 cmd += ["-ss", f"{t:.2f}"]
-        self.proc = subprocess.Popen(cmd + [src], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+            self.proc = subprocess.Popen(cmd + [src], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+            return
+        if not self.alive():
+            self._spawn_mpv()
+        self._ipc("set_property", "start", f"{t:.2f}" if t > 0 else "none")
+        if self.preloaded == src and t <= 0 and self._ipc("playlist-next", "force"):
+            self._ipc("playlist-clear")             # it was loaded in advance: starts at once
+        else:
+            self._ipc("loadfile", src, "replace")
+        self.preloaded = None
+        self._ipc("set_property", "pause", False)
+
+    def preload(self, src):
+        """Start loading the next song in the background (mpv only)."""
+        if self.kind == "mpv" and src and self.alive() and self.preloaded != src:
+            self._ipc("playlist-clear")
+            if self._ipc("loadfile", src, "append"):
+                self.preloaded = src
+
+    def seek(self, t):
+        """Jump inside the song that is playing. Returns False if that is not possible."""
+        if self.kind == "mpv" and self.alive():
+            msg = self._ipc("seek", max(0.0, t), "absolute")
+            return bool(msg) and msg.get("error") == "success"
+        return False
+
+    def ended(self):
+        """The song has finished (mpv keeps the end of the song open)."""
+        if self.kind != "mpv":
+            return self.kind is not None and not self.alive()
+        if not self.alive():
+            return True
+        if time.monotonic() - self.started_at < 3:
+            return False
+        msg = self._ipc("get_property", "eof-reached")
+        if msg and msg.get("data") is True:
+            return True
+        msg = self._ipc("get_property", "idle-active")
+        return bool(msg) and msg.get("data") is True
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -1015,7 +1067,7 @@ class AudioOut:
             return None
         try:
             with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(0.3)
+                s.settimeout(0.5)
                 s.connect(self.sock)
                 s.sendall((json.dumps({"command": list(command), "request_id": 7}) + "\n").encode())
                 data = b""
@@ -1055,6 +1107,15 @@ class AudioOut:
         return data if isinstance(data, str) and data.strip() else None
 
     def stop(self):
+        """Silence. mpv stays open (ready for the next song); ffplay is closed."""
+        if self.kind == "mpv" and self.alive():
+            if self._ipc("stop") is not None:
+                self.preloaded = None
+                return
+        self.close()
+
+    def close(self):
+        """Close the sound player completely (when leaving the player)."""
         if self.alive():
             try:
                 if hasattr(signal, "SIGCONT"):
@@ -1064,6 +1125,7 @@ class AudioOut:
             except Exception:
                 pass
         self.proc = None
+        self.preloaded = None
 
 
 # ====================================================================== media info
@@ -1336,7 +1398,17 @@ class MusicPlayer:
         self.view = NowPlayingView(opts, label, controls)
 
     def start(self, t=0.0):
-        self.stop()
+        """Start the song (sound + equalizer) at t seconds."""
+        self.start_viz(t)
+        self.audio.start(self.src, self.position)
+        self.clock_start = time.monotonic()
+        self.preloaded_next = False
+
+    def start_viz(self, t):
+        """(Re)start only the equalizer's copy of the sound at t seconds."""
+        if self.viz and self.viz.poll() is None:
+            self.viz.kill()
+            self.viz.wait()
         self.position = max(0.0, min(t, self.duration - 1)) if self.duration else 0.0
         cmd = ["ffmpeg", "-loglevel", "quiet"]
         if self.position:
@@ -1345,11 +1417,20 @@ class MusicPlayer:
             cmd += ["-re"]      # the equalizer reads at listening speed: no second full download
         cmd += ["-i", self.src, "-vn", "-ac", "1", "-ar", str(self.RATE), "-f", "s16le", "-"]
         self.viz = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=DEVNULL, stderr=DEVNULL, **LOW)
-        self.audio.start(self.src, self.position)
         self.clock_start = time.monotonic()
+        self.last_sync = time.monotonic()
         self.frames = 0
         self.paused = False
         self.buffer = b""
+
+    def jump(self, t):
+        """Seek: the sound jumps inside the song that is already playing (no break, no
+        new download); only the equalizer is restarted."""
+        if self.audio.seek(max(0.0, min(t, self.duration - 1))):
+            self.start_viz(t)
+            self.audio.set_pause(False)
+        else:
+            self.start(t)
 
     def stop(self):
         if self.viz and self.viz.poll() is None:
@@ -1448,7 +1529,7 @@ class MusicPlayer:
         """Returns 'quit'/'next'/'prev' to leave, True if the sound restarted, else None."""
         if isinstance(key, tuple) and key[0] == "seek":
             if not self.live and self.duration:
-                self.start(key[1] * self.duration)
+                self.jump(key[1] * self.duration)
                 return True
             return None
         if isinstance(key, tuple) and key[0] == "vol":
@@ -1487,7 +1568,7 @@ class MusicPlayer:
         elif key in ("+", "up", "-", "down"):
             self.audio.change_volume(10 if key in ("+", "up") else -10)
         elif key in ("left", "right") and not self.live and self.duration:
-            self.start(self.played() + (-10 if key == "left" else 10))
+            self.jump(self.played() + (-10 if key == "left" else 10))
             return True
         return None
 
@@ -1543,8 +1624,15 @@ class MusicPlayer:
                     else:
                         levels = self.spectrum.fall()
                     self.draw(levels)
-                    ended = (self.audio.kind and not self.audio.alive()) if self.audio.kind else False
-                    if ended or (self.duration and self.played() > self.duration + 1.5):
+                    if time.monotonic() - getattr(self, "last_end_check", 0) > 0.5:
+                        self.last_end_check = time.monotonic()
+                        if self.audio.ended():
+                            return "end"
+                        # a few seconds in: start loading the next song in the background
+                        if not self.preloaded_next and self.played() > 4 and self.ctx.get("next_src"):
+                            self.preloaded_next = True
+                            self.audio.preload(self.ctx["next_src"])
+                    if not self.audio.kind and self.duration and self.played() > self.duration + 1.5:
                         return "end"
                     wait_with_keys(1 / 12)
                     continue
@@ -1582,7 +1670,7 @@ def collect_files(path, shuffle):
     return files
 
 
-def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None):
+def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None, source=None):
     """Play items; n/p move around, q quits. Handles repeat (off/all/one) and shuffle,
     which the player screen can switch through the shared `ctx` dictionary.
     `more()` (optional) returns new items when the list is about to end: an endless stream."""
@@ -1635,6 +1723,7 @@ def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None)
                 else:
                     ctx["next"] = name(items[order[0]]) if ctx["repeat"] == "all" and n > 1 else ""
                 ctx["index"] = f"{pos + 1}/{n}" if n > 1 else ""
+                ctx["next_src"] = source(items[order[pos + 1]]) if source and pos + 1 < n else None
                 try:
                     player = make_player(items[i], audio, ctx)
                     errors = 0
@@ -1669,7 +1758,7 @@ def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None)
         except KeyboardInterrupt:
             pass
         finally:
-            audio.stop()
+            audio.close()
 
 
 def make_file_player(opts):
@@ -1808,7 +1897,8 @@ def resume_last(opts, settings):
         else:
             show_message("этих файлов больше нет на телефоне")
     elif kind == "audius" and last.get("tracks"):
-        play_list(last["tracks"], opts, make_audius_player(opts), name=lambda t: t.get("title", ""))
+        play_list(last["tracks"], opts, make_audius_player(opts), name=lambda t: t.get("title", ""),
+                  source=audius_stream)
     elif kind == "wave":
         start_wave(opts, settings)
 
@@ -3068,16 +3158,7 @@ _AUDIUS_HOST = []
 def audius_host():
     """Audius' API address (asked once: the service lists its servers itself)."""
     if not _AUDIUS_HOST:
-        host = "https://api.audius.co"
-        try:
-            req = urllib.request.Request("https://api.audius.co", headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=6) as r:
-                listed = (json.load(r) or {}).get("data") or []
-            if listed:
-                host = random.choice(listed).rstrip("/")
-        except Exception:
-            pass
-        _AUDIUS_HOST.append(host)
+        _AUDIUS_HOST.append("https://api.audius.co")
     return _AUDIUS_HOST[0]
 
 
@@ -3210,7 +3291,8 @@ def audius_menu(opts):
             keep = ("id", "title", "user", "duration", "artwork", "is_streamable")
             remember_last({"kind": "audius", "title": tracks[pick].get("title", ""),
                            "tracks": [{k: t.get(k) for k in keep} for t in tracks[pick:pick + 30]]})
-            play_list(tracks, opts, make_audius_player(opts), start=pick, name=lambda t: t.get("title", ""))
+            play_list(tracks, opts, make_audius_player(opts), start=pick, name=lambda t: t.get("title", ""),
+                      source=audius_stream)
 
 
 def start_audius_wave(opts, settings):
@@ -3226,7 +3308,8 @@ def start_audius_wave(opts, settings):
         show_message("волна не нашла песен. попробуй другое настроение.")
         return
     play_list(first, opts, make_audius_player(opts), name=lambda t: t.get("title", ""),
-              more=lambda: [o["deezer"] for o in wave.next_batch(8)], ctx={"wave": wave})
+              more=lambda: [o["deezer"] for o in wave.next_batch(8)], ctx={"wave": wave},
+              source=audius_stream)
 
 
 def run_spotify(opts):
