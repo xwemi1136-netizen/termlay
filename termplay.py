@@ -1580,7 +1580,7 @@ class Spotify:
 
     def __init__(self):
         self.cfg = load_json("spotify.json", {})
-        self._local = threading.local()      # one kept-alive connection per thread
+        self._pool = queue.LifoQueue()        # open connections, shared by all screens
 
     def save(self):
         save_json("spotify.json", self.cfg)
@@ -1693,19 +1693,21 @@ class Spotify:
             except urllib.error.HTTPError as e:
                 return e.code, e.read()
         for attempt in (1, 2):
-            conn = getattr(self._local, "conn", None)
-            if conn is None:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
                 conn = http.client.HTTPSConnection("api.spotify.com", timeout=10)
-                self._local.conn = conn
             try:
                 conn.request(method, path, body=data, headers=headers)
                 r = conn.getresponse()
-                return r.status, r.read()
+                result = r.status, r.read()
             except (OSError, http.client.HTTPException):
-                conn.close()
-                self._local.conn = None
+                conn.close()                 # a stale connection: try once more with a new one
                 if attempt == 2:
                     raise
+                continue
+            self._pool.put(conn)
+            return result
         return 0, b""
 
     def api(self, method, path, params=None, body=None):
