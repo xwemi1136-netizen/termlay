@@ -96,7 +96,8 @@ def _screen_enter():
         _fs_old = termios.tcgetattr(sys.stdin)
         tty.setcbreak(sys.stdin.fileno())
     # alternate screen, hide cursor, report taps/clicks (SGR mouse mode)
-    sys.stdout.write(CSI + "?1049h" + CSI + "?25l" + CSI + "?1000h" + CSI + "?1006h" + CSI + "2J")
+    sys.stdout.write(CSI + "?1049h" + CSI + "?25l" + CSI + "?1000h" + CSI + "?1006h")
+    clear_screen()
     sys.stdout.flush()
 
 
@@ -253,8 +254,48 @@ def fit(text, width):
     return text if len(text) <= width else text[:max(0, width - 1)] + "…"
 
 
+_lines = {}          # row -> what put() last wrote there (identical lines are skipped)
+_occupied = {}       # row -> [(first_col, last_col)] cells that hold something
+_SEQ_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+
+
+def clear_screen():
+    _lines.clear()
+    _occupied.clear()
+    if "SNOW" in globals():
+        SNOW.forget()
+    sys.stdout.write(CSI + "2J")
+
+
+def _text_end(text):
+    """Last screen column with a visible character (cursor moves inside `text` count)."""
+    col, end, i = 1, 0, 0
+    while i < len(text):
+        if text[i] == "\x1b":
+            m = _SEQ_RE.match(text, i)
+            if m:
+                if m[2] == "H":
+                    parts = m[1].split(";")
+                    col = int(parts[1]) if len(parts) > 1 and parts[1] else 1
+                i = m.end()
+                continue
+        w = 2 if unicodedata.east_asian_width(text[i]) in "WF" else 1
+        if text[i] != " ":
+            end = max(end, col + w - 1)
+        col += w
+        i += 1
+    return end
+
+
 def put(row, text, style=""):
-    """Write one full line at `row` (1-based), clearing what was there."""
+    """Write one full line at `row` (1-based), clearing what was there.
+    Skips the write when the line is already on screen: the terminal is the slow part."""
+    key = style + text
+    if _lines.get(row) == key:
+        return
+    _lines[row] = key
+    end = _text_end(text)
+    _occupied[row] = [(1, end)] if end else []
     sys.stdout.write(f"{CSI}{row};1H{CSI}0m{CSI}2K{style}{text}{CSI}0m")
 
 
@@ -393,7 +434,7 @@ def draw_seek(row, x0, width, frac, wave, accent, live=False):
             return rgb((255, 255, 255))
         return rgb(accent) if c < head else rgb(DIM_RGB)
     for i, line in enumerate(braille_wave(width, 2, amp, color)):
-        sys.stdout.write(f"{CSI}{row + i};1H{CSI}2K{CSI}{row + i};{x0}H{line}")
+        put(row + i, f"{CSI}{row + i};{x0}H{line}")
 
 
 class Buttons:
@@ -414,13 +455,13 @@ class Buttons:
         gap = max(1, min(self.gap * 2, (cols - total) // max(1, n + 1)))
         x = max(1, (cols - total - gap * (n - 1)) // 2 + 1)
         self.spans = []
-        out = [f"{CSI}{row};1H{CSI}0m{CSI}2K"]
+        out = []
         for (_, key), text in zip(self.items, labels):
             style = WHITE if key in active else DARK if key in dim else GREY
             out.append(f"{CSI}{row};{x}H{style}{text}{CSI}0m")
             self.spans.append((x, x + disp_width(text) - 1, key))
             x += disp_width(text) + gap
-        sys.stdout.write("".join(out))
+        put(row, "".join(out))
 
     def hit(self, x, y):
         if abs(y - self.row) > 1 or not self.spans:
@@ -507,7 +548,7 @@ class NowPlayingView:
             for label, key in buttons:
                 self.header_spans.append((x, x + disp_width(label) - 1, key))
                 x += disp_width(label) + 3
-        sys.stdout.write(CSI + "2J")
+        clear_screen()
         mid = center(self.label, cols - 2)
         line = (" ‹" + mid[2:])[:cols - 1 - disp_width(right)]
         line += " " * max(0, cols - 1 - disp_width(line) - disp_width(right)) + right
@@ -546,7 +587,7 @@ class NowPlayingView:
             d = abs(r - (h - 1) / 2) / max(1, h / 2)      # brighter in the middle
             return rgb(mix(self.accent, DIM_RGB, min(0.85, d * 0.9)))
         for i, line in enumerate(braille_wave(w, h, amp, color)):
-            sys.stdout.write(f"{CSI}{self.viz_y + i};1H{CSI}2K{CSI}{self.viz_y + i};2H{line}")
+            put(self.viz_y + i, f"{CSI}{self.viz_y + i};2H{line}")
 
     def draw_seek(self, played, duration, wave):
         frac = played / duration if duration else 0
@@ -600,43 +641,136 @@ _thumbs = {}
 _thumbs_pending = set()
 _thumbs_queue = queue.Queue()
 thumbs_ready = threading.Event()
-_thumbs_thread = None
+_thumbs_threads = []
 IMAGE = {"mode": "color"}
+CACHE_DIR = os.path.expanduser("~/.cache/termplay")
+
+
+def cached_picture(src, w, h, make):
+    """Pictures are kept on the phone, so the second time they appear instantly."""
+    try:
+        stamp = "" if src.startswith(("http://", "https://")) else str(os.stat(src).st_mtime_ns)
+    except OSError:
+        stamp = ""
+    name = hashlib.sha1(f"{src}|{stamp}|{w}x{h}".encode()).hexdigest()
+    path = os.path.join(CACHE_DIR, name[:2], name)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) == w * h * 3:
+            return data
+        if data == b"none":
+            return None
+    except OSError:
+        pass
+    data = make()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data or b"none")
+    except OSError:
+        pass
+    return data
+
+
+def fetch_picture(src, w, h):
+    """A picture from a link or a media file, sized w x h (cached)."""
+    def make():
+        if src.startswith(("http://", "https://")):
+            req = urllib.request.Request(src, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return image_from_bytes(r.read(3_000_000), w, h)
+        is_video = os.path.splitext(src)[1].lower() in VIDEO_EXT
+        img = load_image(w, h, path=src, seek=1.0 if is_video else None)
+        if img is None and is_video:
+            img = load_image(w, h, path=src)
+        return img
+    try:
+        return cached_picture(src, w, h, make)
+    except Exception:
+        return None
 
 
 def _thumb_worker():
     while True:
         src, w, h = _thumbs_queue.get()
-        img = None
-        try:
-            if src.startswith(("http://", "https://")):
-                req = urllib.request.Request(src, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=6) as r:
-                    img = load_image(w, h, data=r.read(3_000_000))
-            else:
-                is_video = os.path.splitext(src)[1].lower() in VIDEO_EXT
-                img = load_image(w, h, path=src, seek=1.0 if is_video else None)
-                if img is None and is_video:
-                    img = load_image(w, h, path=src)
-        except Exception:
-            img = None
-        _thumbs[(src, w, h)] = img or False
+        _thumbs[(src, w, h)] = fetch_picture(src, w, h) or False
         thumbs_ready.set()
 
 
 def get_thumb(src, w, h):
     """The picture if it is ready, False if there is none, None while it is loading."""
-    global _thumbs_thread
     key = (src, w, h)
     if key in _thumbs:
         return _thumbs[key]
     if key not in _thumbs_pending:
         _thumbs_pending.add(key)
-        if _thumbs_thread is None:
-            _thumbs_thread = threading.Thread(target=_thumb_worker, daemon=True)
-            _thumbs_thread.start()
+        while len(_thumbs_threads) < 3:
+            t = threading.Thread(target=_thumb_worker, daemon=True)
+            t.start()
+            _thumbs_threads.append(t)
         _thumbs_queue.put(key)
     return None
+
+
+# ---------- snow
+
+class Snow:
+    """Snowflakes falling through the empty parts of the screen (never over text or pictures)."""
+    CHARS = "··•*"
+
+    def __init__(self):
+        self.on = False
+        self.flakes = []
+        self.last = 0.0
+
+    def free(self, x, y, cols, rows):
+        if not (1 <= x <= cols and 1 <= y <= rows):
+            return False
+        return not any(a <= x <= b for a, b in _occupied.get(y, ()))
+
+    def tick(self):
+        if not self.on:
+            return
+        now = time.monotonic()
+        if now - self.last < 0.07:
+            return
+        dt = min(0.25, now - self.last) if self.last else 0.07
+        self.last = now
+        cols, rows = term_size()
+        want = max(8, cols * rows // 55)
+        while len(self.flakes) < want:
+            self.flakes.append({"x": random.uniform(1, cols), "y": random.uniform(-rows, rows),
+                                "v": random.uniform(2.0, 5.5), "ph": random.uniform(0, 6.3),
+                                "ch": random.choice(self.CHARS), "c": random.choice((255, 252, 249, 245)),
+                                "at": None})
+        del self.flakes[want:]
+        out = []
+        for f in self.flakes:
+            f["y"] += f["v"] * dt
+            f["x"] += math.sin(now * 1.3 + f["ph"]) * 1.2 * dt
+            if f["y"] > rows + 1:
+                f["y"], f["x"] = 0.0, random.uniform(1, cols)
+            pos = (int(f["x"]), int(f["y"]))
+            if pos == f["at"]:
+                continue
+            if f["at"] and self.free(*f["at"], cols, rows):
+                out.append(f"{CSI}{f['at'][1]};{f['at'][0]}H ")        # wipe the old flake
+            f["at"] = None
+            if self.free(*pos, cols, rows):
+                out.append(f"{CSI}{pos[1]};{pos[0]}H{CSI}38;5;{f['c']}m{f['ch']}{CSI}0m")
+                f["at"] = pos
+        if out:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+
+    def forget(self):
+        """The screen was cleared: the flakes on it are gone."""
+        for f in self.flakes:
+            f["at"] = None
+
+
+SNOW = Snow()
 
 
 # ====================================================================== pictures
@@ -671,6 +805,11 @@ def draw_rgb(buf, w, h, top=1, left=1, mode="color"):
                     line.append(ASCII_RAMP[(a + b) // 2 * (len(ASCII_RAMP) - 1) // 255])
         line.append(CSI + "0m")
         out.append("".join(line))
+        r = top + y // 2
+        _lines.pop(r, None)
+        spans = _occupied.setdefault(r, [])
+        if (left, left + w - 1) not in spans:
+            spans.append((left, left + w - 1))
     sys.stdout.write("".join(out))
 
 
@@ -869,7 +1008,7 @@ class VideoPlayer:
         self.clock_start = time.monotonic()
         self.frame_index = 0
         self.paused = False
-        sys.stdout.write(CSI + "2J")
+        clear_screen()
 
     def stop(self):
         if self.video and self.video.poll() is None:
@@ -1087,7 +1226,7 @@ class MusicPlayer:
                     time.sleep(0.1)
                     pixels = get_thumb(self.art_src, side, side)
             else:
-                pixels = load_image(side, side, path=self.art_src)
+                pixels = fetch_picture(self.art_src, side, side)
             if not pixels:
                 self.view.plan(False)
         self.view.set_art(pixels or None)
@@ -1123,6 +1262,7 @@ class MusicPlayer:
             nxt = self.ctx.get("next")
             v.draw_footer(f"далее · {nxt}" if nxt else "")
         sys.stdout.flush()
+        SNOW.tick()
 
     def feed(self, chunk):
         n = len(chunk) // 2
@@ -1279,7 +1419,7 @@ def play_list(items, opts, make_player, start=0, name=None):
                     errors = 0
                 except Exception as e:   # broken file: show it and skip
                     errors += 1
-                    sys.stdout.write(CSI + "2J")
+                    clear_screen()
                     put(2, " " + fit(f"пропускаю {name(items[i])}: {e}", term_size()[0] - 2), DIM)
                     sys.stdout.flush()
                     time.sleep(1)
@@ -1630,6 +1770,11 @@ class SpotifyRemote:
         self.art_wanted = threading.Event()
         self.redraw_static = True
         self.spectrum_levels = [0.0] * 28
+        last = load_json("spotify_last.json", None)
+        if isinstance(last, dict) and last.get("item"):
+            self.state = dict(last, is_playing=False)          # until Spotify answers
+            self.current_id = last["item"].get("id")
+            self.message = "обновляю…"
         play = (lambda: "❚❚" if (self.state or {}).get("is_playing") else " ▶ ", " ")
         self.view = NowPlayingView(opts, "spotify", [
             (lambda: "⟲¹" if (self.state or {}).get("repeat_state") == "track" else "⟲", "r"),
@@ -1708,12 +1853,7 @@ class SpotifyRemote:
         # Spotify gives 640, 300 and 64 px versions: take the smallest that is big enough
         fitting = [im for im in images if (im.get("width") or 640) >= side * 2] or images
         url = min(fitting, key=lambda im: im.get("width") or 640)["url"]
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return image_from_bytes(r.read(), side, side)
-        except Exception:
-            return None
+        return fetch_picture(url, side, side)          # kept on the phone: instant next time
 
     def art_worker(self):
         while self.running:
@@ -1833,6 +1973,7 @@ class SpotifyRemote:
         if playing and duration and played >= duration + 0.3:
             self.song_ended()
         sys.stdout.flush()
+        SNOW.tick()
 
     # ---------- actions
     def switch_to(self, item, forward):
@@ -2051,6 +2192,13 @@ class SpotifyRemote:
                 pass
             finally:
                 self.running = False
+                with self.lock:
+                    if self.state and self.state.get("item"):
+                        try:
+                            save_json("spotify_last.json", {k: self.state.get(k) for k in
+                                      ("item", "device", "progress_ms", "repeat_state", "shuffle_state")})
+                        except OSError:
+                            pass
 
 
 def small_image(obj):
@@ -2222,7 +2370,7 @@ def menu(title, items, selected=0, subtitle="", logo=False):
             dirty = False
             if clear:
                 clear = False
-                sys.stdout.write(CSI + "2J")
+                clear_screen()
             if show_logo:
                 put(2, center("t e r m p l a y", cols - 1), WHITE)
                 put(3, center(subtitle, cols - 1), DIM)
@@ -2244,8 +2392,7 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                 pic = items[idx][2] if len(items[idx]) > 2 else None
                 chosen = idx == selected
                 mark = f"{WHITE}›" if chosen else " "
-                put(row, f"{CSI}{row};{text_x}H" + (WHITE if chosen else GREY) + fit(label, width))
-                sys.stdout.write(f"{CSI}{row};1H{mark}{CSI}0m")
+                put(row, mark + f"{CSI}0m{CSI}{row};{text_x}H" + (WHITE if chosen else GREY) + fit(label, width))
                 if item_h >= 2:
                     put(row + 1, f"{CSI}{row + 1};{text_x}H" + (GREY if chosen else DARK) + fit(hint or "", width))
                     if item_h == 3:
@@ -2276,9 +2423,10 @@ def menu(title, items, selected=0, subtitle="", logo=False):
             def color(c, r, w=w, t=t):
                 return rgb(mix((255, 255, 255), DIM_RGB, 0.25 + 0.6 * abs(math.sin(c / w * math.pi + t))))
             for i, line in enumerate(braille_wave(w, 2, amp, color)):
-                sys.stdout.write(f"{CSI}{5 + i};1H{CSI}2K{CSI}{5 + i};3H{line}")
+                put(5 + i, f"{CSI}{5 + i};3H{line}")
             sys.stdout.flush()
-        ev = read_event(0.09 if show_logo else 0.3)
+        SNOW.tick()
+        ev = read_event(0.07 if show_logo or SNOW.on else 0.3)
         if ev is None:
             continue
         if isinstance(ev, tuple) and ev[0] == "tap":
@@ -2314,7 +2462,7 @@ def text_input(title, prompt, initial=""):
     try:
         while True:
             cols, rows = term_size()
-            sys.stdout.write(CSI + "2J")
+            clear_screen()
             put(1, fit(title, cols), CSI + "1;38;5;81m")
             put(3, fit(prompt, cols))
             put(6, "Enter — готово, Esc — назад", CSI + "2m")
@@ -2339,7 +2487,7 @@ def text_input(title, prompt, initial=""):
 
 def show_message(text, wait=True):
     cols, rows = term_size()
-    sys.stdout.write(CSI + "2J")
+    clear_screen()
     lines = []
     for paragraph in str(text).split("\n"):
         while len(paragraph) > cols - 2:
@@ -2525,67 +2673,100 @@ def first_existing(*paths):
 MODES = [("color", "цветная"), ("gray", "чёрно-белая"), ("ascii", "из символов")]
 
 
+HELP_TEXT = (
+    "меню: нажимай на пункт пальцем или выбирай стрелками и enter. "
+    "«‹ назад» внизу или в углу возвращает назад.\n\n"
+    "в плеере:\n"
+    "|◀  ▶|   предыдущий / следующий\n"
+    "◀◀  ▶▶   назад / вперёд на 10 секунд\n"
+    "❚❚        пауза\n"
+    "−  +     громкость\n"
+    "⟲  ⤮     повтор / вперемешку\n"
+    "☆        станцию в избранное\n\n"
+    "в spotify вверху: ⌕ поиск, ≡ плейлисты, ✦ похожее.\n\n"
+    "перемотка: нажми на волну под названием,\n"
+    "и песня перескочит туда.")
+
+
+def settings_menu(opts, settings):
+    sel = 0
+    while True:
+        items = [("◐  картинка: " + dict(MODES)[opts.mode], "цветная · чёрно-белая · из символов"),
+                 ("*  снег: " + ("включён" if SNOW.on else "выключен"), "снежинки падают по экрану"),
+                 ("▤  все папки телефона", "найти музыку и видео где угодно"),
+                 ("⌫  очистить кэш картинок", "если обложки показываются старые"),
+                 ("⏏  выйти из spotify", "забыть вход в аккаунт"),
+                 ("?  как пользоваться", "кнопки и подсказки")]
+        choice = menu("⚙ настройки", items, sel, "")
+        if choice is None:
+            return
+        sel = choice
+        if choice == 0:
+            names = [m for m, _ in MODES]
+            opts.mode = names[(names.index(opts.mode) + 1) % len(names)]
+            IMAGE["mode"] = settings["mode"] = opts.mode
+        elif choice == 1:
+            SNOW.on = settings["snow"] = not SNOW.on
+            clear_screen()
+        elif choice == 2:
+            browse(first_existing("~/storage/shared", "~/storage", "~"), opts)
+        elif choice == 3:
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+            _thumbs.clear()
+            _thumbs_pending.clear()
+            show_message("кэш очищен ✓")
+        elif choice == 4:
+            for name in ("spotify.json", "spotify_last.json"):
+                try:
+                    os.remove(os.path.join(CONFIG_DIR, name))
+                except OSError:
+                    pass
+            show_message("вышел из spotify ✓\nв следующий раз он попросит войти заново.")
+        elif choice == 5:
+            show_message(HELP_TEXT)
+        save_json("settings.json", settings)
+
+
 def main_menu(opts):
     settings = load_json("settings.json", {})
     if settings.get("mode") in dict(MODES) and opts.mode_default:
         opts.mode = settings["mode"]
+    SNOW.on = bool(settings.get("snow", False))
     sel = 0
     with fullscreen():
         while True:
-            mode_name = dict(MODES)[opts.mode]
-            items = [("♫  видео и музыка", "из папки «загрузки»"),
-                     ("▤  все папки", "музыка, видео, камера…"),
+            items = [("●  spotify", "поиск, плейлисты, пульт"),
                      ("◉  радио", "тысячи станций, жанры, избранное"),
-                     ("●  spotify", "пульт для приложения spotify"),
+                     ("♫  мои файлы", "музыка и видео из «загрузок»"),
                      ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
-                     ("◐  картинка: " + mode_name, "нажми, чтобы переключить"),
-                     ("?  как пользоваться", "кнопки и подсказки"),
+                     ("⚙  настройки", "картинка, снег, папки, помощь"),
                      ("✕  выход", "до встречи")]
             IMAGE["mode"] = opts.mode
-            choice = menu("termplay", items, sel, "видео · музыка · радио · spotify", logo=True)
-            if choice is None or choice == 7:
+            choice = menu("termplay", items, sel, "spotify · радио · музыка · видео", logo=True)
+            if choice is None or choice == 5:
                 return
             sel = choice
             try:
                 if choice == 0:
-                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
-                elif choice == 1:
-                    browse(first_existing("~/storage/shared", "~/storage", "~"), opts)
-                elif choice == 2:
-                    radio_menu(opts, settings)
-                elif choice == 3:
                     run_spotify(opts)
-                elif choice == 4:
+                elif choice == 1:
+                    radio_menu(opts, settings)
+                elif choice == 2:
+                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                elif choice == 3:
                     artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
                     if artist:
                         sp = Spotify()
                         show_recommendations(opts, artist, sp=sp if sp.cfg.get("refresh_token") else None)
-                elif choice == 5:
-                    names = [m for m, _ in MODES]
-                    opts.mode = names[(names.index(opts.mode) + 1) % len(names)]
-                    settings["mode"] = opts.mode
-                    save_json("settings.json", settings)
-                elif choice == 6:
-                    show_message(
-                        "меню: нажимай на пункт пальцем или выбирай стрелками и enter. "
-                        "«‹ назад» внизу или в углу возвращает назад.\n\n"
-                        "в плеере:\n"
-                        "|◀  ▶|   предыдущий / следующий\n"
-                        "◀◀  ▶▶   назад / вперёд на 10 секунд\n"
-                        "❚❚        пауза\n"
-                        "−  +     громкость\n"
-                        "⟲  ⤮     повтор / вперемешку\n"
-                        "☆        станцию в избранное\n"
-                        "✦        похожая музыка (в spotify)\n\n"
-                        "перемотка: нажми на волну или полоску\n"
-                        "под названием, и песня перескочит туда.")
+                elif choice == 4:
+                    settings_menu(opts, settings)
             except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
                 if e.code not in (None, 0):
                     show_message(str(e.code))
             except KeyboardInterrupt:
                 pass
             except Exception as e:
-                show_message(f"Что-то пошло не так:\n{e}")
+                show_message(f"что-то пошло не так:\n{e}")
 
 
 # ====================================================================== main
