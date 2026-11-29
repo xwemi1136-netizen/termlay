@@ -481,11 +481,22 @@ def waveform(path, n):
     return wave
 
 
+def _low_priority():
+    """For helper programs (equalizer, pictures, waves): the sound player goes first."""
+    try:
+        os.nice(10)
+    except (OSError, AttributeError):
+        pass
+
+
+LOW = {"preexec_fn": _low_priority} if os.name == "posix" else {}
+
+
 def _compute_waveform(path, n):
     try:
         res = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-i", path, "-vn", "-ac", "1",
                               "-ar", "1000", "-f", "s16le", "-"],
-                             capture_output=True, stdin=DEVNULL, timeout=120)
+                             capture_output=True, stdin=DEVNULL, timeout=120, **LOW)
     except (OSError, subprocess.TimeoutExpired):
         return None
     samples = array.array("h")
@@ -956,7 +967,7 @@ def load_image(w, h, path=None, data=None, seek=None):
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     try:
         res = subprocess.run(cmd, input=data, capture_output=True, timeout=15,
-                             stdin=None if data is not None else DEVNULL)
+                             stdin=None if data is not None else DEVNULL, **LOW)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return res.stdout if len(res.stdout) == w * h * 3 else None
@@ -983,7 +994,9 @@ class AudioOut:
             return
         if self.kind == "mpv":
             cmd = ["mpv", "--no-video", "--really-quiet", "--no-terminal",
-                   f"--volume={self.volume}", f"--input-ipc-server={self.sock}"]
+                   f"--volume={self.volume}", f"--input-ipc-server={self.sock}",
+                   "--cache=yes", "--cache-secs=60", "--demuxer-readahead-secs=30",
+                   "--audio-buffer=1", "--cache-pause-initial=yes", "--cache-pause-wait=3"]
             if t > 0:
                 cmd.append(f"--start={t:.2f}")
         else:
@@ -1331,7 +1344,7 @@ class MusicPlayer:
         if self.stream:
             cmd += ["-re"]      # the equalizer reads at listening speed: no second full download
         cmd += ["-i", self.src, "-vn", "-ac", "1", "-ar", str(self.RATE), "-f", "s16le", "-"]
-        self.viz = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=DEVNULL, stderr=DEVNULL)
+        self.viz = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=DEVNULL, stderr=DEVNULL, **LOW)
         self.audio.start(self.src, self.position)
         self.clock_start = time.monotonic()
         self.frames = 0
@@ -1533,7 +1546,7 @@ class MusicPlayer:
                     ended = (self.audio.kind and not self.audio.alive()) if self.audio.kind else False
                     if ended or (self.duration and self.played() > self.duration + 1.5):
                         return "end"
-                    wait_with_keys(frame_time)
+                    wait_with_keys(1 / 12)
                     continue
 
                 # song file: decode in step with the clock so the wave matches the sound
@@ -3523,11 +3536,17 @@ MENU_BUTTONS = [("‹ назад", "esc"), ("▲", "up"), ("▼", "down"), ("ok 
 THUMB_W, THUMB_H = 6, 6        # 6 cells wide x 3 rows tall = a little square picture
 
 
-def menu(title, items, selected=0, subtitle="", logo=False, refresh=None):
+CARD_PIC = 10      # the "now playing" card: a 10 x 5 cell cover
+
+
+def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=None):
     """Minimal black-and-white list. items = [(label, hint)] or [(label, hint, picture)],
     where picture is a file path or a link to an image (shown in pixels next to the item).
     refresh() (optional) returns fresh (items, subtitle) — called about once a second.
+    card() (optional) returns {"pic", "title", "hint", "more"} for a big card above the list
+    (or None); choosing the card returns -1.
     Returns the chosen index, or None for back. Arrows + Enter, wheel, or a tap."""
+    card_data = None
     if not items:
         return None
     last_refresh = time.monotonic()
@@ -3559,8 +3578,18 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None):
         item_h = (3 if has_pics else 2) if rows >= 20 else 1     # tall items: easy to tap
         show_logo = logo and rows >= 22
         list_top = 9 if show_logo else 5
+        new_card = card() if card and rows >= 26 else None
+        if new_card != card_data:
+            if (new_card is None) != (card_data is None):
+                clear = True
+            card_data, dirty = new_card, True
+        card_top = list_top
+        if card_data:
+            list_top += CARD_PIC // 2 + 1
+        if selected == -1 and not card_data:
+            selected = 0
         visible = max(1, (rows - list_top - 3) // item_h)
-        if selected < offset:
+        if selected >= 0 and selected < offset:
             offset = selected
         elif selected >= offset + visible:
             offset = selected - visible + 1
@@ -3577,6 +3606,23 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None):
                 put(2, " " + fit(subtitle, cols - 2), DIM)
                 put(3, " " + "─" * (cols - 2), DARK)
             hit_rows = {}
+            if card_data:                 # the big card: cover on the left, three lines of text
+                img = get_thumb(card_data["pic"], CARD_PIC, CARD_PIC) if card_data.get("pic") else False
+                pic = rgb_rows(img, CARD_PIC, CARD_PIC, IMAGE["mode"]) if img else \
+                    tuple(f"{DARK}{'·' * CARD_PIC}{CSI}0m" for _ in range(CARD_PIC // 2))
+                texts = [(WHITE, card_data.get("title", "")), (GREY, card_data.get("hint", "")),
+                         (DARK, card_data.get("more", ""))]
+                tx = 3 + CARD_PIC + 2
+                for r in range(CARD_PIC // 2):
+                    row = card_top + r
+                    mark = f"{WHITE}{UI['marker']}" if selected == -1 and r == 0 else " "
+                    text = ""
+                    if 1 <= r <= 3:
+                        style, words = texts[r - 1]
+                        text = f"{CSI}{row};{tx}H{style}{fit(words, cols - tx)}"
+                    put(row, f"{mark}{CSI}0m{CSI}{row};3H{pic[r]}{text}")
+                    hit_rows[row] = -1
+                put(card_top + CARD_PIC // 2, "")
             text_x = 3 + (THUMB_W + 2 if has_pics and item_h == 3 else 0)
             width = cols - text_x
             for n in range(visible):
@@ -3639,9 +3685,15 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None):
             ev = {"q": "esc", "й": "esc", "k": "up", "j": "down"}.get(ev[1], ev[1])
         dirty = True
         if ev in ("up", "wheelup"):
-            selected = (selected - 1) % len(items)
+            if card_data and selected == 0:
+                selected = -1
+            else:
+                selected = (selected - 1) % len(items) if selected >= 0 else len(items) - 1
         elif ev in ("down", "wheeldown"):
-            selected = (selected + 1) % len(items)
+            if card_data and selected == len(items) - 1:
+                selected = -1
+            else:
+                selected = (selected + 1) % len(items)
         elif ev == "pageup":
             selected = max(0, selected - visible)
         elif ev == "pagedown":
@@ -4016,19 +4068,6 @@ def main_menu(opts):
     def build():
         """The menu as it is right now: cards first, then the usual items."""
         items, actions = [], []
-        np = box["np"]
-        if np:
-            item = np["item"]
-            played = (np.get("progress_ms") or 0) / 1000
-            if np.get("is_playing"):
-                played += time.monotonic() - box["at"]
-            left = max(0, (item.get("duration_ms") or 0) / 1000 - played)
-            state = "▶" if np.get("is_playing") else "❚❚"
-            hint = f"{artists_of(item)} · ещё {fmt_time(left)}"
-            if box["next"]:
-                hint += f" · далее: {box['next']}"
-            items.append((f"{state} {item.get('name', '')}", hint))
-            actions.append("np")
         last = load_json("last.json", None)
         if isinstance(last, dict) and last.get("kind") in LAST_KINDS:
             items.append(("↻ продолжить: " + fit(last.get("title", ""), 40), LAST_KINDS[last["kind"]]))
@@ -4048,6 +4087,22 @@ def main_menu(opts):
         built["actions"] = actions
         return items, f"{greeting()} · {time.strftime('%H:%M')}"
 
+    def now_card():
+        """What Spotify plays: cover, name, artist, time left and the next song."""
+        np = box["np"]
+        if not np:
+            return None
+        item = np["item"]
+        played = (np.get("progress_ms") or 0) / 1000
+        if np.get("is_playing"):
+            played += time.monotonic() - box["at"]
+        left = max(0, (item.get("duration_ms") or 0) / 1000 - played)
+        more = f"{'▶' if np.get('is_playing') else '❚❚'} ещё {fmt_time(left)}"
+        if box["next"]:
+            more += f" · далее: {box['next']}"
+        return {"pic": small_image(item.get("album")), "title": item.get("name", ""),
+                "hint": artists_of(item), "more": more}
+
     chosen = "wave"
     with fullscreen():
         try:
@@ -4056,10 +4111,10 @@ def main_menu(opts):
                 items, subtitle = build()
                 actions = built["actions"]
                 sel = actions.index(chosen) if chosen in actions else 0   # the same item, even if cards moved it
-                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build)
+                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build, card=now_card)
                 if choice is None:
                     return
-                action = built["actions"][choice]
+                action = "np" if choice == -1 else built["actions"][choice]
                 if action == "exit":
                     return
                 chosen = action
