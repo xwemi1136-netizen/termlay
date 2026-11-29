@@ -51,4 +51,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    // the music engine: plays in the background, notification + lock screen controls
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("androidx.media3:media3-session:1.4.1")
+    // picks the main colour of a cover
+    implementation("androidx.palette:palette-ktx:1.0.0")
 }
