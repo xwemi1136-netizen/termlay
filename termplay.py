@@ -17,8 +17,10 @@ Keys:  space pause | left/right seek 10s | n / p next / previous
 import argparse
 import array
 import base64
+import concurrent.futures
 import functools
 import hashlib
+import http.client
 import http.server
 import json
 import math
@@ -1013,11 +1015,11 @@ class MusicPlayer:
     WINDOW = 256
 
     def __init__(self, src, opts, audio, ctx, title, subtitle="",
-                 duration=0.0, live=False, cover=False, station=None):
+                 duration=0.0, live=False, cover=False, station=None, art=None):
         self.src, self.opts, self.audio, self.ctx = src, opts, audio, ctx
         self.title, self.subtitle, self.duration, self.live = title, subtitle, duration, live
         self.station = station
-        self.art_src = src if cover else (station or {}).get("favicon") or None
+        self.art_src = src if cover else art or (station or {}).get("favicon") or None
         self.viz = None
         self.paused = False
         self.window = [0.0] * self.WINDOW
@@ -1421,6 +1423,7 @@ class Spotify:
 
     def __init__(self):
         self.cfg = load_json("spotify.json", {})
+        self._local = threading.local()      # one kept-alive connection per thread
 
     def save(self):
         save_json("spotify.json", self.cfg)
@@ -1519,30 +1522,53 @@ class Spotify:
                                  "refresh_token": self.cfg["refresh_token"]})
         return self.cfg["access_token"]
 
-    def api(self, method, path, params=None):
-        """Returns (status_code, json_or_None)."""
-        url = "https://api.spotify.com/v1" + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        for attempt in (1, 2):
-            headers = {"Authorization": "Bearer " + self.token()}
-            data = None
-            if method in ("PUT", "POST"):
-                data = b""
-                headers["Content-Length"] = "0"
-            req = urllib.request.Request(url, method=method, headers=headers, data=data)
+    def _send(self, method, path, headers, data):
+        """One HTTPS request. Re-uses an open connection: on a phone a new secure
+        connection costs about a second, so this makes everything much snappier."""
+        if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"):
+            req = urllib.request.Request("https://api.spotify.com" + path, method=method,
+                                         headers=headers, data=data)
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
-                    body = r.read()
-                    return r.status, (json.loads(body) if body.strip() else None)
+                    return r.status, r.read()
             except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 1:
-                    self.cfg["expires_at"] = 0       # token expired: refresh and retry
-                    continue
-                try:
-                    return e.code, json.loads(e.read() or b"null")
-                except ValueError:
-                    return e.code, None
+                return e.code, e.read()
+        for attempt in (1, 2):
+            conn = getattr(self._local, "conn", None)
+            if conn is None:
+                conn = http.client.HTTPSConnection("api.spotify.com", timeout=10)
+                self._local.conn = conn
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                r = conn.getresponse()
+                return r.status, r.read()
+            except (OSError, http.client.HTTPException):
+                conn.close()
+                self._local.conn = None
+                if attempt == 2:
+                    raise
+        return 0, b""
+
+    def api(self, method, path, params=None, body=None):
+        """Returns (status_code, json_or_None)."""
+        url = "/v1" + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else (b"" if method in ("PUT", "POST") else None)
+        for attempt in (1, 2):
+            headers = {"Authorization": "Bearer " + self.token()}
+            if data is not None:
+                headers["Content-Length"] = str(len(data))
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+            status, raw = self._send(method, url, headers, data)
+            if status == 401 and attempt == 1:
+                self.cfg["expires_at"] = 0       # token expired: refresh and retry
+                continue
+            try:
+                return status, (json.loads(raw) if raw and raw.strip() else None)
+            except ValueError:
+                return status, None
         return 401, None
 
 
@@ -1561,30 +1587,37 @@ def image_from_bytes(data, w, h):
 
 
 class SpotifyRemote:
-    """'Now playing' remote for the Spotify app, in the same style as the music player."""
+    """'Now playing' remote for the Spotify app.
+
+    Spotify's servers report a song change a few seconds late, so the remote predicts it:
+    it keeps the upcoming song (from the queue) with its cover already downloaded, and
+    the previous songs in a history. Pressing ▶| or |◀ updates the screen at once."""
 
     def __init__(self, sp, opts):
         self.sp, self.opts = sp, opts
-        self.state = None            # last /me/player answer
+        self.state = None            # last /me/player answer (or our prediction)
         self.state_time = 0.0
         self.message = "подключаюсь к spotify…"
         self.lock = threading.Lock()
         self.commands = queue.Queue()
         self.refresh_soon = threading.Event()
         self.running = True
-        self.waiting_change = None   # track id we are leaving (after next/previous)
+        self.leaving = set()         # songs we skipped away from (Spotify may still report them)
         self.burst_until = 0.0
-        self.art_for = None
+        self.current_id = None
+        self.history = []            # songs played before (for |◀)
+        self.upcoming = []           # songs from the queue (for ▶|)
+        self.art_cache = {}          # song id -> cover pixels (already sized)
+        self.art_shown = None
         self.art_wanted = threading.Event()
-        self.art_ready = False
-        self.next_name = ""
+        self.redraw_static = True
         self.spectrum_levels = [0.0] * 28
         play = (lambda: "❚❚" if (self.state or {}).get("is_playing") else " ▶ ", " ")
         self.view = NowPlayingView(opts, "spotify", [
             (lambda: "⟲¹" if (self.state or {}).get("repeat_state") == "track" else "⟲", "r"),
             ("|◀", "p"), play, ("▶|", "n"), ("⤮", "s")])
 
-    # ---------- talking to Spotify (background threads, the screen never waits)
+    # ---------- background: Spotify state
     def worker(self):
         next_poll = 0.0
         while self.running:
@@ -1597,38 +1630,72 @@ class SpotifyRemote:
                     code, body = self.sp.api(*cmd)
                     with self.lock:
                         self.handle_error(code, body)
-                    next_poll = time.monotonic() + 0.25
+                    next_poll = time.monotonic() + 0.3
                 if self.refresh_soon.is_set() or time.monotonic() >= next_poll:
                     self.refresh_soon.clear()
                     code, body = self.sp.api("GET", "/me/player", {"additional_types": "episode"})
                     with self.lock:
                         if code == 200 and body:
-                            new_id = (body.get("item") or {}).get("id")
-                            if self.waiting_change and new_id == self.waiting_change \
-                                    and time.monotonic() < self.burst_until:
-                                pass       # Spotify has not switched yet: keep the old screen
-                            else:
-                                self.waiting_change = None
-                                self.state, self.state_time = body, time.monotonic()
-                                if not cmd:
-                                    self.message = ""
+                            self.accept(body, quiet=bool(cmd))
                         elif code == 204:
                             self.state = None
                             self.message = "ничего не играет. открой spotify и включи песню."
                         else:
                             self.handle_error(code, body)
-                    fast = self.waiting_change and time.monotonic() < self.burst_until
-                    next_poll = time.monotonic() + (10 if code == 429 else 0.3 if fast else 1.2)
-                    item_id = ((self.state or {}).get("item") or {}).get("id")
-                    if item_id != self.art_for:
-                        self.art_wanted.set()
+                    fast = self.leaving and time.monotonic() < self.burst_until
+                    next_poll = time.monotonic() + (10 if code == 429 else 0.4 if fast else 1.5)
             except Exception as e:      # no internet etc.: keep trying
                 with self.lock:
                     self.message = f"нет связи со spotify: {e}"
                 next_poll = time.monotonic() + 3
 
+    def accept(self, body, quiet=False):
+        """Take Spotify's answer, unless it is the stale song we just skipped away from."""
+        new_item = body.get("item") or {}
+        new_id = new_item.get("id")
+        if new_id in self.leaving and new_id != self.current_id and time.monotonic() < self.burst_until:
+            return                       # Spotify has not caught up yet: keep our prediction
+        self.leaving.clear()
+        if new_id != self.current_id:    # the song changed by itself (or elsewhere)
+            old = (self.state or {}).get("item")
+            if old and old.get("id") != new_id:
+                self.history = (self.history + [old])[-30:]
+            self.current_id = new_id
+            self.upcoming = []
+            self.art_wanted.set()
+        self.state, self.state_time = body, time.monotonic()
+        if not quiet:
+            self.message = ""
+        self.show_art_for(new_item)
+
+    def show_art_for(self, item):
+        """Put the cover on screen at once if we already have it (called with the lock held)."""
+        item_id = (item or {}).get("id")
+        if item_id == self.art_shown:
+            return
+        if item_id in self.art_cache:
+            self.view.set_art(self.art_cache[item_id])
+            self.art_shown = item_id
+            self.redraw_static = True
+        else:
+            self.art_wanted.set()
+
+    # ---------- background: covers and the queue
+    def fetch_art(self, item, side):
+        images = (item.get("album") or {}).get("images") or item.get("images") or []
+        if not images or not side:
+            return None
+        # Spotify gives 640, 300 and 64 px versions: take the smallest that is big enough
+        fitting = [im for im in images if (im.get("width") or 640) >= side * 2] or images
+        url = min(fitting, key=lambda im: im.get("width") or 640)["url"]
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return image_from_bytes(r.read(), side, side)
+        except Exception:
+            return None
+
     def art_worker(self):
-        """Downloads the cover (and the next song name) whenever the song changes."""
         while self.running:
             if not self.art_wanted.wait(0.5):
                 continue
@@ -1637,32 +1704,28 @@ class SpotifyRemote:
                 item = (self.state or {}).get("item") or {}
                 side = self.view.side
             item_id = item.get("id")
-            if item_id == self.art_for:
-                continue
-            images = (item.get("album") or {}).get("images") or item.get("images") or []
-            art = None
-            if images and side:
-                url = (images[0] if side > 64 or len(images) < 2 else images[1])["url"]
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                    with urllib.request.urlopen(req, timeout=10) as r:
-                        art = image_from_bytes(r.read(), side, side)
-                except Exception:
-                    art = None
-            nxt = ""
-            try:
+            if item_id and item_id not in self.art_cache:            # 1. the current cover
+                art = self.fetch_art(item, side)
+                with self.lock:
+                    self.art_cache[item_id] = art
+                    if ((self.state or {}).get("item") or {}).get("id") == item_id:
+                        self.art_shown = None
+                        self.show_art_for(item)
+            try:                                                   # 2. what comes next
                 code, body = self.sp.api("GET", "/me/player/queue")
-                if code == 200 and body and body.get("queue"):
-                    first = body["queue"][0]
-                    who = ", ".join(a["name"] for a in first.get("artists", []))
-                    nxt = first.get("name", "") + (f" — {who}" if who else "")
+                upcoming = (body or {}).get("queue") or [] if code == 200 else []
             except Exception:
-                pass
+                upcoming = []
             with self.lock:
-                self.art_for = item_id
-                self.view.set_art(art)
-                self.next_name = nxt
-                self.art_ready = True
+                self.upcoming = [u for u in upcoming if u.get("id") != self.current_id][:5]
+            for nxt in self.upcoming[:2]:                           # 3. covers ahead of time
+                if nxt.get("id") and nxt["id"] not in self.art_cache:
+                    art = self.fetch_art(nxt, side)
+                    with self.lock:
+                        self.art_cache[nxt["id"]] = art
+            with self.lock:
+                for key in list(self.art_cache)[:-12]:              # keep memory small
+                    del self.art_cache[key]
 
     def handle_error(self, code, body):
         if code < 300:
@@ -1698,9 +1761,12 @@ class SpotifyRemote:
 
     def layout(self):
         with self.lock:
+            old_side = self.view.side
             self.view.plan(True)
-            self.art_for = None          # size changed: fetch the cover again
-            self.art_ready = True
+            if self.view.side != old_side:      # new size: covers must be fetched again
+                self.art_cache.clear()
+                self.art_shown = None
+            self.redraw_static = True
         self.art_wanted.set()
 
     def fake_levels(self, playing):
@@ -1719,17 +1785,15 @@ class SpotifyRemote:
         v = self.view
         with self.lock:
             st, msg = self.state, self.message
-            redraw_static, self.art_ready = self.art_ready, False
+            redraw, self.redraw_static = self.redraw_static, False
             played, duration = self.progress()
-            nxt = self.next_name
-        if redraw_static:
-            v.draw_static()
+            nxt = self.upcoming[0] if self.upcoming else None
+        if redraw:
+            v.draw_static(right="✦ похожее ")
         item = (st or {}).get("item") or {}
         playing = bool((st or {}).get("is_playing"))
         if item:
-            artists = ", ".join(a["name"] for a in item.get("artists", [])) or \
-                (item.get("show") or {}).get("name", "")
-            v.draw_text(item.get("name", ""), artists)
+            v.draw_text(item.get("name", ""), artists_of(item))
         else:
             v.draw_text("spotify", "")
         v.draw_viz(self.fake_levels(playing), alive=playing)
@@ -1745,12 +1809,47 @@ class SpotifyRemote:
         if msg:
             v.draw_footer(msg, flash=True)
         else:
-            v.draw_footer(f"далее · {nxt}" if nxt else "")
-        if playing and duration and played >= duration:
-            self.refresh_soon.set()               # song ended: ask what's next
+            v.draw_footer(f"далее · {nxt.get('name', '')} — {artists_of(nxt)}" if nxt else "")
+        if playing and duration and played >= duration + 0.3:
+            self.song_ended()
         sys.stdout.flush()
 
     # ---------- actions
+    def switch_to(self, item, forward):
+        """Show `item` right now, before Spotify confirms (called with the lock held)."""
+        old = (self.state or {}).get("item")
+        if forward and old:
+            self.history = (self.history + [old])[-30:]
+        if old and old.get("id") != item.get("id"):
+            self.leaving.add(old.get("id"))
+        self.burst_until = time.monotonic() + 8
+        self.current_id = item.get("id")
+        self.state = dict(self.state or {}, item=item, progress_ms=0, is_playing=True)
+        self.state_time = time.monotonic()
+        self.show_art_for(item)
+        self.art_wanted.set()          # fetch the queue again (and the cover, if missing)
+
+    def skip(self, forward):
+        with self.lock:
+            played, _ = self.progress()
+            if forward and self.upcoming:
+                self.switch_to(self.upcoming.pop(0), True)
+            elif not forward and self.history and played < 3:
+                self.switch_to(self.history.pop(), False)
+            elif not forward and self.state:
+                self.state["progress_ms"] = 0       # Spotify restarts the song first
+                self.state_time = time.monotonic()
+            else:
+                self.leaving.add(((self.state or {}).get("item") or {}).get("id"))
+                self.burst_until = time.monotonic() + 8
+        self.commands.put(("POST", "/me/player/next" if forward else "/me/player/previous"))
+
+    def song_ended(self):
+        with self.lock:
+            if self.upcoming and (self.state or {}).get("repeat_state") != "track":
+                self.switch_to(self.upcoming.pop(0), True)
+        self.refresh_soon.set()
+
     def set_volume(self, vol):
         with self.lock:
             dev = (self.state or {}).get("device") or {}
@@ -1771,16 +1870,15 @@ class SpotifyRemote:
             self.state_time = time.monotonic()
         self.commands.put(("PUT", "/me/player/seek", {"position_ms": ms}))
 
-    def skip(self, forward):
+    def recommendations(self):
         with self.lock:
             item = (self.state or {}).get("item") or {}
-            self.waiting_change = item.get("id")
-            self.burst_until = time.monotonic() + 5    # ask Spotify often until it switches
-            if self.state:
-                self.state["progress_ms"] = 0
-                self.state_time = time.monotonic()
-            self.message = "▶| переключаю…" if forward else "|◀ переключаю…"
-        self.commands.put(("POST", "/me/player/next" if forward else "/me/player/previous"))
+        artist = ((item.get("artists") or [{}])[0]).get("name")
+        if not artist:
+            self.message = "сначала включи песню в spotify"
+            return
+        show_recommendations(self.opts, artist, item.get("name", ""), self.sp)
+        self.layout()
 
     def run(self):
         threading.Thread(target=self.worker, daemon=True).start()
@@ -1795,13 +1893,18 @@ class SpotifyRemote:
                     self.draw()
                     ev = read_key(0.08)
                     if isinstance(ev, tuple) and ev[0] == "tap":
-                        ev = self.view.hit(ev[1], ev[2])
+                        if ev[2] <= 2 and ev[1] >= self.view.cols - 12:
+                            ev = "m"                                   # "✦ похожее"
+                        else:
+                            ev = self.view.hit(ev[1], ev[2])
                     if isinstance(ev, tuple) and ev[0] == "seek":
                         self.seek(ev[1])
                     elif isinstance(ev, tuple) and ev[0] == "vol":
                         self.set_volume(ev[1] * 100)
                     elif ev == "q":
                         break
+                    elif ev == "m":
+                        self.recommendations()
                     elif ev == " ":
                         with self.lock:
                             playing = bool((self.state or {}).get("is_playing"))
@@ -1829,6 +1932,7 @@ class SpotifyRemote:
                             if self.state:
                                 self.state["shuffle_state"] = shuffle
                         self.commands.put(("PUT", "/me/player/shuffle", {"state": str(shuffle).lower()}))
+                        self.art_wanted.set()          # the queue order changes
                     elif ev == "r":
                         states = ["off", "context", "track"]
                         cur = (self.state or {}).get("repeat_state", "off")
@@ -1841,6 +1945,111 @@ class SpotifyRemote:
                 pass
             finally:
                 self.running = False
+
+
+def artists_of(item):
+    return ", ".join(a.get("name", "") for a in (item or {}).get("artists", [])) or \
+        ((item or {}).get("show") or {}).get("name", "")
+
+
+# ---------- recommendations (Deezer's open catalogue: free, no key needed)
+
+def deezer(path, params=None):
+    url = "https://api.deezer.com" + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = json.load(r)
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(data["error"].get("message", "deezer error"))
+    return data
+
+
+def recommend(artist, title=""):
+    """Songs you may like: the artist's best songs plus songs of similar artists."""
+    found = deezer("/search/artist", {"q": artist, "limit": 1}).get("data") or []
+    if not found:
+        return []
+    main = found[0]
+    recs = []
+    top = deezer(f"/artist/{main['id']}/top", {"limit": 6}).get("data") or []
+    recs += [(t, f"ещё от {main['name']}") for t in top
+             if t.get("title", "").lower() != (title or "").lower()][:3]
+    related = (deezer(f"/artist/{main['id']}/related", {"limit": 10}).get("data") or [])[:10]
+
+    def tops(a):
+        try:
+            return [(t, f"похоже на {main['name']}")
+                    for t in deezer(f"/artist/{a['id']}/top", {"limit": 2}).get("data") or []]
+        except Exception:
+            return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        for group in pool.map(tops, related):
+            recs += group
+    return recs
+
+
+def play_recs_in_spotify(sp, tracks, start):
+    """Find the chosen songs in Spotify and play them there. Returns an error text or ''."""
+    def find(t):
+        artist = (t.get("artist") or {}).get("name", "")
+        for q in (f'track:"{t.get("title", "")}" artist:"{artist}"', f'{t.get("title", "")} {artist}'):
+            code, body = sp.api("GET", "/search", {"q": q, "type": "track", "limit": 1})
+            if code != 200:
+                return None, code
+            items = ((body or {}).get("tracks") or {}).get("items") or []
+            if items:
+                return items[0]["uri"], code
+        return None, 200
+    chosen = tracks[start:start + 10]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        found = list(pool.map(find, chosen))
+    uris = [uri for uri, _ in found if uri]
+    if not uris:
+        code = found[0][1] if found else 0
+        return "spotify не нашёл эти песни" if code == 200 else f"spotify не дал искать (ошибка {code})"
+    code, body = sp.api("PUT", "/me/player/play", body={"uris": uris})
+    if code >= 300:
+        reason = ((body or {}).get("error") or {}).get("message", "") if isinstance(body, dict) else ""
+        return f"spotify не включил песню ({code} {reason})"
+    return ""
+
+
+def show_recommendations(opts, artist, title="", sp=None):
+    show_message("✦ подбираю похожую музыку…", wait=False)
+    try:
+        recs = recommend(artist, title)
+    except Exception as e:
+        show_message(f"не получилось найти рекомендации:\n{e}")
+        return
+    if not recs:
+        show_message(f"не нашёл похожего на «{artist}»")
+        return
+    tracks = [t for t, _ in recs]
+    items = [(t.get("title", ""), f"{(t.get('artist') or {}).get('name', '')} · {why}",
+              (t.get("album") or {}).get("cover_medium")) for t, why in recs]
+    sel = 0
+    while True:
+        choice = menu(f"✦ похоже на {artist}", items, sel,
+                      "нажми — заиграет в spotify" if sp else "30-секундные отрывки")
+        if choice is None:
+            return
+        sel = choice
+        if sp:
+            show_message("включаю в spotify…", wait=False)
+            error = play_recs_in_spotify(sp, tracks, choice)
+            if not error:
+                return
+            show_message(error + "\n\nсыграю 30-секундный отрывок.")
+        previews = [t for t in tracks[choice:] if t.get("preview")]
+        if not previews:
+            show_message("у этих песен нет отрывков")
+            continue
+
+        def make(t, audio, ctx):
+            return MusicPlayer(t["preview"], opts, audio, ctx, t.get("title", ""),
+                               (t.get("artist") or {}).get("name", ""), duration=30.0,
+                               art=(t.get("album") or {}).get("cover_big"))
+        play_list(previews, opts, make, name=lambda t: t.get("title", ""))
 
 
 def run_spotify(opts):
@@ -2213,12 +2422,13 @@ def main_menu(opts):
                      ("▤  все папки", "музыка, видео, камера…"),
                      ("◉  радио", "тысячи станций, жанры, избранное"),
                      ("●  spotify", "пульт для приложения spotify"),
+                     ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
                      ("◐  картинка: " + mode_name, "нажми, чтобы переключить"),
                      ("?  как пользоваться", "кнопки и подсказки"),
                      ("✕  выход", "до встречи")]
             IMAGE["mode"] = opts.mode
             choice = menu("termplay", items, sel, "видео · музыка · радио · spotify", logo=True)
-            if choice is None or choice == 6:
+            if choice is None or choice == 7:
                 return
             sel = choice
             try:
@@ -2231,11 +2441,16 @@ def main_menu(opts):
                 elif choice == 3:
                     run_spotify(opts)
                 elif choice == 4:
+                    artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
+                    if artist:
+                        sp = Spotify()
+                        show_recommendations(opts, artist, sp=sp if sp.cfg.get("refresh_token") else None)
+                elif choice == 5:
                     names = [m for m, _ in MODES]
                     opts.mode = names[(names.index(opts.mode) + 1) % len(names)]
                     settings["mode"] = opts.mode
                     save_json("settings.json", settings)
-                elif choice == 5:
+                elif choice == 6:
                     show_message(
                         "меню: нажимай на пункт пальцем или выбирай стрелками и enter. "
                         "«‹ назад» внизу или в углу возвращает назад.\n\n"
@@ -2244,7 +2459,9 @@ def main_menu(opts):
                         "◀◀  ▶▶   назад / вперёд на 10 секунд\n"
                         "❚❚        пауза\n"
                         "−  +     громкость\n"
-                        "☆        станцию в избранное\n\n"
+                        "⟲  ⤮     повтор / вперемешку\n"
+                        "☆        станцию в избранное\n"
+                        "✦        похожая музыка (в spotify)\n\n"
                         "перемотка: нажми на волну или полоску\n"
                         "под названием, и песня перескочит туда.")
             except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
