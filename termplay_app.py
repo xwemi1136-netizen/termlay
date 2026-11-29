@@ -309,6 +309,55 @@ def center(text, width):
 GREY, DIM, DARK, WHITE = CSI + "38;5;250m", CSI + "38;5;245m", CSI + "38;5;239m", CSI + "1;38;5;255m"
 SOFT_WHITE = (232, 232, 232)
 DIM_RGB = (62, 62, 62)
+
+# ---------- appearance: themes and everything else you can change in ⚙ → оформление
+#             text colours: white (titles), grey (normal), dim (hints), dark (quiet), accent, track
+THEMES = {
+    "моно":           [(245, 245, 245), (190, 190, 190), (140, 140, 140), (78, 78, 78), (232, 232, 232), (62, 62, 62)],
+    "неон":           [(255, 240, 255), (205, 175, 235), (160, 115, 205), (90, 60, 125), (255, 60, 200), (60, 30, 80)],
+    "закат":          [(255, 240, 225), (240, 185, 145), (205, 135, 105), (115, 70, 58), (255, 125, 60), (70, 40, 35)],
+    "океан":          [(232, 250, 255), (155, 205, 225), (105, 160, 190), (50, 88, 112), (40, 200, 255), (25, 55, 75)],
+    "лес":            [(235, 255, 235), (165, 212, 165), (115, 168, 115), (58, 92, 58), (90, 230, 120), (30, 60, 35)],
+    "киберпанк":      [(255, 255, 170), (120, 240, 255), (235, 95, 200), (95, 65, 125), (255, 230, 0), (60, 40, 80)],
+    "ретро-терминал": [(140, 255, 140), (90, 215, 90), (65, 165, 65), (32, 92, 32), (90, 255, 90), (20, 60, 20)],
+    "янтарь":         [(255, 210, 110), (232, 172, 72), (192, 132, 52), (102, 72, 32), (255, 182, 62), (62, 42, 16)],
+}
+UI_OPTIONS = [   # key, name in the menu, [(value, how it is shown)]
+    ("theme", "тема", [(t, t) for t in THEMES]),
+    ("accent", "цвет акцента", [("cover", "из обложки"), ("theme", "цвет темы")]),
+    ("wave", "живая волна", [("fill", "плавная"), ("bars", "столбики"), ("dots", "контур"),
+                             ("line", "линия"), ("off", "выключена")]),
+    ("wave_h", "высота волны", [("2", "низкая"), ("3", "средняя"), ("5", "высокая")]),
+    ("cover", "обложка", [("big", "большая"), ("medium", "средняя"), ("small", "маленькая"), ("off", "без обложки")]),
+    ("seek", "полоса перемотки", [("wave", "волна песни"), ("line", "тонкая линия")]),
+    ("marker", "значок выбора", [(m, m) for m in ("›", "▶", "●", "→", "»", "♪")]),
+    ("snow_amount", "сколько снега", [("few", "мало"), ("normal", "средне"), ("many", "много"),
+                                      ("blizzard", "метель")]),
+    ("snow_style", "какой снег", [("dots", "точки · •"), ("stars", "звёздочки ✧ ⋆"), ("flakes", "снежинки * ✻")]),
+    ("menu_wave", "волна в главном меню", [("on", "показывать"), ("off", "скрыть")]),
+    ("show_next", "«далее» внизу плеера", [("on", "показывать"), ("off", "скрыть")]),
+    ("show_volume", "громкость в плеере", [("on", "показывать"), ("off", "скрыть")]),
+]
+UI_DEFAULTS = {key: values[0][0] for key, _, values in UI_OPTIONS}
+UI_DEFAULTS.update(wave_h="3", title="t e r m p l a y", name="")
+UI = dict(UI_DEFAULTS)
+THEME_ACCENT = [SOFT_WHITE]
+SNOW_CHARS = {"dots": "··•", "stars": "✧⋆·", "flakes": "*✻·"}
+SNOW_DENSITY = {"few": 120, "normal": 55, "many": 30, "blizzard": 15}
+
+
+def apply_ui(saved=None):
+    """Use the saved look (or the defaults): colours of every screen change at once."""
+    global GREY, DIM, DARK, WHITE, SOFT_WHITE, DIM_RGB
+    if saved is not None:
+        UI.clear()
+        UI.update(UI_DEFAULTS)
+        UI.update({k: v for k, v in saved.items() if k in UI_DEFAULTS})
+    white, grey, dim, dark, accent, track = THEMES.get(UI["theme"], THEMES["моно"])
+    WHITE = CSI + "1m" + rgb(white)
+    GREY, DIM, DARK = rgb(grey), rgb(dim), rgb(dark)
+    SOFT_WHITE, DIM_RGB = accent, track
+    THEME_ACCENT[0] = accent
 BRAILLE_BITS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
 
 
@@ -322,7 +371,7 @@ def mix(c1, c2, t):
 
 def accent_from(pixels):
     """The most colourful tone of a cover, made bright enough to read on black."""
-    if not pixels:
+    if not pixels or UI["accent"] == "theme":
         return SOFT_WHITE
     scored = []
     for i in range(0, len(pixels) - 2, 3 * 3):
@@ -349,20 +398,30 @@ def smooth_sample(levels, f):
     return a + (b - a) * t
 
 
-def braille_wave(width, height, amp, color_of):
-    """A mirrored, filled wave drawn with braille dots (2x4 dots in every cell).
-    amp(x) gives 0..1 for each dot column x; color_of(cell_x, cell_row) gives a colour code."""
+def braille_wave(width, height, amp, color_of, style="fill"):
+    """A mirrored wave drawn with braille dots (2x4 dots in every cell).
+    amp(x) gives 0..1 for each dot column x; color_of(cell_x, cell_row) gives a colour code.
+    style: "fill" (solid shape), "dots" (only its outline) or "line" (one wavy line)."""
     dots_h = height * 4
     mid = (dots_h - 1) / 2
     cells = [[0] * width for _ in range(height)]
+    prev = None
     for x in range(width * 2):
-        half = max(0.0, min(1.0, amp(x))) * dots_h / 2
-        lo, hi = int(mid - half + 0.5), int(mid + half + 0.5)
-        if hi <= lo:
-            lo, hi = int(mid), int(mid) + 1
+        a = max(0.0, min(1.0, amp(x)))
         cx, bit = x // 2, x % 2
-        for y in range(max(0, lo), min(dots_h - 1, hi) + 1):
-            cells[y // 4][cx] |= BRAILLE_BITS[y % 4][bit]
+        if style == "line":       # an oscilloscope-like line that swings with the music
+            y = int(mid + a * (dots_h / 2 - 0.5) * math.sin(x * 0.45 + time.monotonic() * 6) + 0.5)
+            ys = range(min(y, prev), max(y, prev) + 1) if prev is not None else (y,)
+            prev = y
+        else:
+            half = a * dots_h / 2
+            lo, hi = int(mid - half + 0.5), int(mid + half + 0.5)
+            if hi <= lo:
+                lo, hi = int(mid), int(mid) + 1
+            ys = (lo, hi) if style == "dots" else range(lo, hi + 1)
+        for y in ys:
+            if 0 <= y < dots_h:
+                cells[y // 4][cx] |= BRAILLE_BITS[y % 4][bit]
     lines = []
     for r in range(height):
         parts, last = [], None
@@ -539,8 +598,10 @@ class NowPlayingView:
             cols = min(cols, self.opts.width)
         self.cols, self.rows = cols, rows
         side = 0
-        if want_art:
-            side = min(cols - 4, (rows - 20) * 2)
+        wave_h = 1 if UI["wave"] == "off" else int(UI["wave_h"])
+        if want_art and UI["cover"] != "off":
+            side = min(cols - 4, (rows - 17 - wave_h) * 2)
+            side = int(side * {"big": 1.0, "medium": 0.72, "small": 0.5}.get(UI["cover"], 1.0))
             side -= side % 2
             if side < 10:
                 side = 0
@@ -548,7 +609,7 @@ class NowPlayingView:
         y = 3 + (side // 2 + 1 if side else 0)
         self.title_y = y
         self.viz_y = y + 3
-        self.viz_h = 3 if side else max(3, rows - self.viz_y - 10)
+        self.viz_h = wave_h if side else max(wave_h, rows - self.viz_y - 10)
         self.seek_y = self.viz_y + self.viz_h + 1
         self.time_y = self.seek_y + 2
         self.ctrl_y = self.time_y + 2
@@ -598,6 +659,22 @@ class NowPlayingView:
         """The live wave: mirrored, smooth, in the cover's colour, softly breathing."""
         w, h = self.cols - 2, self.viz_h
         phase = time.monotonic() * 2.2
+        if UI["wave"] == "off":
+            for i in range(h):
+                put(self.viz_y + i, "")
+            return
+        if UI["wave"] == "bars":          # classic equalizer bars, growing from the bottom
+            n = max(1, w // 2)
+            for r in range(h):
+                from_bottom = h - 1 - r
+                cells = []
+                for c in range(n):
+                    v = smooth_sample(levels, c / max(1, n - 1)) * 0.95 + (0.04 if alive else 0)
+                    fill = v * h - from_bottom
+                    cells.append("█" if fill >= 1 else " " if fill <= 0 else BAR_CHARS[int(fill * 8)])
+                colour = rgb(mix(self.accent, DIM_RGB, 0.65 * from_bottom / max(1, h - 1)))
+                put(self.viz_y + r, f"{CSI}{self.viz_y + r};2H{colour}{' '.join(cells)}")
+            return
 
         def amp(x):
             f = x / (2 * w - 1)
@@ -609,12 +686,13 @@ class NowPlayingView:
         def color(c, r):
             d = abs(r - (h - 1) / 2) / max(1, h / 2)      # brighter in the middle
             return rgb(mix(self.accent, DIM_RGB, min(0.85, d * 0.9)))
-        for i, line in enumerate(braille_wave(w, h, amp, color)):
+        for i, line in enumerate(braille_wave(w, h, amp, color, UI["wave"])):
             put(self.viz_y + i, f"{CSI}{self.viz_y + i};2H{line}")
 
     def draw_seek(self, played, duration, wave):
         frac = played / duration if duration else 0
-        draw_seek(self.seek_y, self.bar_x, self.bar_w, frac, wave, self.accent)
+        draw_seek(self.seek_y, self.bar_x, self.bar_w, frac, wave if UI["seek"] == "wave" else None,
+                  self.accent)
         put(self.time_y, time_row(played, duration, self.cols))
 
     def draw_live(self, elapsed, paused):
@@ -628,6 +706,10 @@ class NowPlayingView:
         self.controls.draw(self.ctrl_y, self.cols, active=active, dim=dim)
 
     def draw_volume(self, volume, top=100):
+        self.vol_visible = UI["show_volume"] == "on"
+        if not self.vol_visible:
+            put(self.vol_y, "")
+            return
         filled = int(round(self.VOL_W * max(0, min(1, volume / top))))
         bar = f"{rgb(self.accent)}{'━' * filled}{rgb(DIM_RGB)}{'─' * (self.VOL_W - filled)}"
         total = self.VOL_W + 8
@@ -635,6 +717,8 @@ class NowPlayingView:
         put(self.vol_y, f"{CSI}{self.vol_y};{self.vol_x0 - 4}H{GREY}−   {bar}   {GREY}+")
 
     def draw_footer(self, text, flash=False):
+        if not flash and UI["show_next"] == "off":
+            text = ""
         put(self.next_y, center(text or "", self.cols - 1), GREY if flash else DARK)
 
     def hit(self, x, y):
@@ -647,7 +731,7 @@ class NowPlayingView:
             return "q"
         if self.seek_y - 1 <= y <= self.seek_y + 2:
             return ("seek", max(0.0, min(1.0, (x - self.bar_x) / max(1, self.bar_w - 1))))
-        if y in (self.vol_y, self.vol_y + 1) and hasattr(self, "vol_x0"):
+        if y in (self.vol_y, self.vol_y + 1) and getattr(self, "vol_visible", False) and hasattr(self, "vol_x0"):
             if x < self.vol_x0 - 1:
                 return "-"
             if x > self.vol_x0 + self.VOL_W:
@@ -761,11 +845,12 @@ class Snow:
         dt = min(0.25, now - self.last) if self.last else 0.07
         self.last = now
         cols, rows = term_size()
-        want = max(8, cols * rows // 55)
+        want = max(4, cols * rows // SNOW_DENSITY.get(UI["snow_amount"], 55))
         while len(self.flakes) < want:
             self.flakes.append({"x": random.uniform(1, cols), "y": random.uniform(-rows, rows),
                                 "v": random.uniform(2.0, 5.5), "ph": random.uniform(0, 6.3),
-                                "ch": random.choice(self.CHARS), "c": random.choice((255, 252, 249, 245)),
+                                "ch": random.choice(SNOW_CHARS.get(UI["snow_style"], self.CHARS)),
+                                "c": random.choice((255, 252, 249, 245)),
                                 "at": None})
         del self.flakes[want:]
         out = []
@@ -2631,8 +2716,9 @@ def load_home(sp):
 
 def greeting():
     hour = time.localtime().tm_hour
-    return ("доброй ночи" if hour < 5 else "доброе утро" if hour < 12 else
+    text = ("доброй ночи" if hour < 5 else "доброе утро" if hour < 12 else
             "добрый день" if hour < 18 else "добрый вечер")
+    return text + (f", {UI['name']}" if UI.get("name") else "")
 
 
 HOME_BUTTONS = [("‹ назад", "esc"), ("⌕ поиск", "search"), ("▲", "up"), ("▼", "down"), ("ok ›", "enter")]
@@ -2894,7 +2980,7 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                 clear = False
                 clear_screen()
             if show_logo:
-                put(2, center("t e r m p l a y", cols - 1), WHITE)
+                put(2, center(UI["title"] or "termplay", cols - 1), WHITE)
                 put(3, center(subtitle, cols - 1), DIM)
             else:
                 put(1, " " + fit(title, cols - 2), WHITE)
@@ -2913,7 +2999,7 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                 label, hint = items[idx][0], items[idx][1]
                 pic = items[idx][2] if len(items[idx]) > 2 else None
                 chosen = idx == selected
-                mark = f"{WHITE}›" if chosen else " "
+                mark = f"{WHITE}{UI['marker']}" if chosen else " "
                 pics = thumb_rows(pic) if has_pics and pic and item_h == 3 else ("", "", "")
                 pic_at = [f"{CSI}{row + r};3H{pics[r]}" if pics[r] else "" for r in range(3)]
                 put(row, mark + f"{CSI}0m" + pic_at[0] + f"{CSI}{row};{text_x}H" +
@@ -2930,7 +3016,10 @@ def menu(title, items, selected=0, subtitle="", logo=False):
             buttons.draw(rows, cols)
             sys.stdout.flush()
 
-        if show_logo:      # the living wave under the title
+        if show_logo and UI["menu_wave"] == "off":
+            put(5, "")
+            put(6, "")
+        elif show_logo:      # the living wave under the title
             w = cols - 4
             t = time.monotonic()
 
@@ -2940,7 +3029,7 @@ def menu(title, items, selected=0, subtitle="", logo=False):
                         + 0.2 * math.sin(t * 3.1 + f * 23)) * math.sin(f * math.pi) ** 0.8
 
             def color(c, r, w=w, t=t):
-                return rgb(mix((255, 255, 255), DIM_RGB, 0.25 + 0.6 * abs(math.sin(c / w * math.pi + t))))
+                return rgb(mix(THEME_ACCENT[0], DIM_RGB, 0.25 + 0.6 * abs(math.sin(c / w * math.pi + t))))
             for i, line in enumerate(braille_wave(w, 2, amp, color)):
                 put(5 + i, f"{CSI}{5 + i};3H{line}")
             sys.stdout.flush()
@@ -3212,10 +3301,48 @@ HELP_TEXT = (
     "и песня перескочит туда.")
 
 
+def appearance_menu(settings):
+    """Every look option in one list: tap to switch to the next choice, changes show at once."""
+    sel = 0
+    while True:
+        items = []
+        for key, name, values in UI_OPTIONS:
+            shown = dict(values).get(UI[key], UI[key])
+            items.append((f"{name}: {shown}", " · ".join(v for _, v in values)[:60]))
+        items += [(f"название на главной: {UI['title'] or '—'}", "нажми, чтобы написать своё"),
+                  (f"твоё имя: {UI['name'] or '—'}", "для приветствия в spotify"),
+                  ("↺ сбросить оформление", "вернуть всё как было")]
+        choice = menu("✎ оформление", items, sel, "нажимай — значение меняется сразу")
+        if choice is None:
+            return
+        sel = choice
+        if choice < len(UI_OPTIONS):
+            key, _, values = UI_OPTIONS[choice]
+            keys = [v for v, _ in values]
+            UI[key] = keys[(keys.index(UI[key]) + 1) % len(keys)] if UI[key] in keys else keys[0]
+        elif choice == len(UI_OPTIONS):
+            text = text_input("название на главной", "как назвать плеер?", UI["title"])
+            if text is not None:
+                UI["title"] = text
+        elif choice == len(UI_OPTIONS) + 1:
+            text = text_input("твоё имя", "как к тебе обращаться?", UI["name"])
+            if text is not None:
+                UI["name"] = text
+        else:
+            UI.clear()
+            UI.update(UI_DEFAULTS)
+        settings["ui"] = dict(UI)
+        save_json("settings.json", settings)
+        apply_ui()
+        SNOW.flakes.clear()
+        clear_screen()
+
+
 def settings_menu(opts, settings):
     sel = 0
     while True:
-        items = [("◐  картинка: " + dict(MODES)[opts.mode], "цветная · чёрно-белая · из символов"),
+        items = [("✎  оформление", "темы, волна, обложка, снег, значки, имя"),
+                 ("◐  картинка: " + dict(MODES)[opts.mode], "цветная · чёрно-белая · из символов"),
                  ("*  снег: " + ("включён" if SNOW.on else "выключен"), "снежинки падают по экрану"),
                  ("▤  все папки телефона", "найти музыку и видео где угодно"),
                  ("⌫  очистить кэш картинок", "если обложки показываются старые"),
@@ -3226,20 +3353,22 @@ def settings_menu(opts, settings):
             return
         sel = choice
         if choice == 0:
+            appearance_menu(settings)
+        elif choice == 1:
             names = [m for m, _ in MODES]
             opts.mode = names[(names.index(opts.mode) + 1) % len(names)]
             IMAGE["mode"] = settings["mode"] = opts.mode
-        elif choice == 1:
+        elif choice == 2:
             SNOW.on = settings["snow"] = not SNOW.on
             clear_screen()
-        elif choice == 2:
-            browse(first_existing("~/storage/shared", "~/storage", "~"), opts)
         elif choice == 3:
+            browse(first_existing("~/storage/shared", "~/storage", "~"), opts)
+        elif choice == 4:
             shutil.rmtree(CACHE_DIR, ignore_errors=True)
             _thumbs.clear()
             _thumbs_pending.clear()
             show_message("кэш очищен ✓")
-        elif choice == 4:
+        elif choice == 5:
             for name in ("spotify.json", "spotify_last.json", "spotify_home.json"):
                 try:
                     os.remove(os.path.join(CONFIG_DIR, name))
@@ -3247,7 +3376,7 @@ def settings_menu(opts, settings):
                     pass
             _SPOTIFY.clear()
             show_message("вышел из spotify ✓\nв следующий раз он попросит войти заново.")
-        elif choice == 5:
+        elif choice == 6:
             show_message(HELP_TEXT)
         save_json("settings.json", settings)
 
@@ -3326,6 +3455,7 @@ def main():
     opts.mode_default = opts.mode is None
     opts.mode = opts.mode or "color"
     IMAGE["mode"] = opts.mode
+    apply_ui(load_json("settings.json", {}).get("ui", {}))
 
     if opts.spotify or opts.spotify_logout:
         try:
