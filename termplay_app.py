@@ -1774,7 +1774,36 @@ def toggle_favorite(station):
     return added
 
 
+def remember_last(entry):
+    try:
+        save_json("last.json", entry)
+    except OSError:
+        pass
+
+
+def resume_last(opts, settings):
+    last = load_json("last.json", None)
+    if not isinstance(last, dict):
+        return
+    kind = last.get("kind")
+    if kind == "radio" and last.get("stations"):
+        play_stations(last["stations"], opts)
+    elif kind == "files":
+        paths = [p for p in last.get("paths") or [] if os.path.exists(p)]
+        if paths:
+            play_list(paths, opts, make_file_player(opts), start=min(last.get("start", 0), len(paths) - 1))
+        else:
+            show_message("этих файлов больше нет на телефоне")
+    elif kind == "audius" and last.get("tracks"):
+        play_list(last["tracks"], opts, make_audius_player(opts), name=lambda t: t.get("title", ""))
+    elif kind == "wave":
+        start_wave(opts, settings)
+
+
 def play_stations(stations, opts, start=0):
+    if stations:
+        remember_last({"kind": "radio", "title": (stations[start].get("name") or "радио").strip(),
+                       "stations": stations[start:start + 30]})
     def make(station, audio, ctx):
         return MusicPlayer(station["url_resolved"], opts, audio, ctx,
                            (station.get("name") or "радио").strip(), station_info(station),
@@ -2980,6 +3009,7 @@ def wave_menu(opts, settings):
 
 
 def start_wave(opts, settings):
+    remember_last({"kind": "wave", "title": "моя волна"})
     if settings.get("wave", {}).get("source") == "audius":
         start_audius_wave(opts, settings)
         return
@@ -3164,6 +3194,9 @@ def audius_menu(opts):
                                  audius_art(t)) for t in tracks], pick, f"песен: {len(tracks)}")
             if pick is None:
                 break
+            keep = ("id", "title", "user", "duration", "artwork", "is_streamable")
+            remember_last({"kind": "audius", "title": tracks[pick].get("title", ""),
+                           "tracks": [{k: t.get(k) for k in keep} for t in tracks[pick:pick + 30]]})
             play_list(tracks, opts, make_audius_player(opts), start=pick, name=lambda t: t.get("title", ""))
 
 
@@ -3490,12 +3523,14 @@ MENU_BUTTONS = [("‹ назад", "esc"), ("▲", "up"), ("▼", "down"), ("ok 
 THUMB_W, THUMB_H = 6, 6        # 6 cells wide x 3 rows tall = a little square picture
 
 
-def menu(title, items, selected=0, subtitle="", logo=False):
+def menu(title, items, selected=0, subtitle="", logo=False, refresh=None):
     """Minimal black-and-white list. items = [(label, hint)] or [(label, hint, picture)],
     where picture is a file path or a link to an image (shown in pixels next to the item).
+    refresh() (optional) returns fresh (items, subtitle) — called about once a second.
     Returns the chosen index, or None for back. Arrows + Enter, wheel, or a tap."""
     if not items:
         return None
+    last_refresh = time.monotonic()
     selected = max(0, min(selected, len(items) - 1))
     buttons = Buttons(MENU_BUTTONS, gap=3)
     offset = 0
@@ -3510,6 +3545,16 @@ def menu(title, items, selected=0, subtitle="", logo=False):
         if thumbs_ready.is_set():
             thumbs_ready.clear()
             dirty = True
+        if refresh and time.monotonic() - last_refresh > 1.0:
+            last_refresh = time.monotonic()
+            new_items, new_subtitle = refresh()
+            if new_items != items or new_subtitle != subtitle:
+                pics = any(len(it) > 2 and it[2] for it in new_items)
+                if pics != has_pics or len(new_items) != len(items):
+                    clear = True
+                if len(new_items) != len(items):     # keep the same item chosen when a card appears
+                    selected = max(0, min(len(new_items) - 1, selected + len(new_items) - len(items)))
+                items, subtitle, has_pics, dirty = new_items, new_subtitle, pics, True
         cols, rows = size
         item_h = (3 if has_pics else 2) if rows >= 20 else 1     # tall items: easy to tap
         show_logo = logo and rows >= 22
@@ -3727,8 +3772,11 @@ def browse(start, opts):
         elif kind == "all":
             if value:
                 random.shuffle(paths)
+            remember_last({"kind": "files", "title": os.path.basename(path), "paths": paths, "start": 0})
             play_list(paths, opts, make_file_player(opts))
         elif kind == "file":
+            remember_last({"kind": "files", "title": os.path.splitext(os.path.basename(paths[value]))[0],
+                           "paths": paths, "start": value})
             play_list(paths, opts, make_file_player(opts), start=value)
 
 
@@ -3926,53 +3974,128 @@ def settings_menu(opts, settings):
         save_json("settings.json", settings)
 
 
+LAST_KINDS = {"radio": "радио", "files": "мои файлы", "audius": "audius", "wave": "моя волна"}
+
+
+def spotify_now(sp, box, alive):
+    """Keeps box["np"] (what Spotify plays) and box["next"] fresh while the main menu is open."""
+    last_id = None
+    while alive["on"]:
+        try:
+            code, body = sp.api("GET", "/me/player")
+            np = body if code == 200 and body and body.get("item") else None
+            box["np"], box["at"] = np, time.monotonic()
+            item_id = ((np or {}).get("item") or {}).get("id")
+            if item_id and item_id != last_id:
+                last_id = item_id
+                code, q = sp.api("GET", "/me/player/queue")
+                nxt = ((q or {}).get("queue") or [None])[0] if code == 200 else None
+                box["next"] = f"{nxt.get('name', '')} — {artists_of(nxt)}" if nxt else ""
+        except Exception:
+            pass
+        for _ in range(40):
+            if not alive["on"]:
+                return
+            time.sleep(0.1)
+
+
 def main_menu(opts):
     settings = load_json("settings.json", {})
     if settings.get("mode") in dict(MODES) and opts.mode_default:
         opts.mode = settings["mode"]
     SNOW.on = bool(settings.get("snow", False))
     threading.Thread(target=prewarm_spotify, args=(opts,), daemon=True).start()
-    sel = 0
+    sp = get_spotify()
+    box = {"np": None, "next": "", "at": 0.0}
+    alive = {"on": True}
+    if spotify_ready(sp):
+        box["started"] = True
+        threading.Thread(target=spotify_now, args=(sp, box, alive), daemon=True).start()
+    built = {}
+
+    def build():
+        """The menu as it is right now: cards first, then the usual items."""
+        items, actions = [], []
+        np = box["np"]
+        if np:
+            item = np["item"]
+            played = (np.get("progress_ms") or 0) / 1000
+            if np.get("is_playing"):
+                played += time.monotonic() - box["at"]
+            left = max(0, (item.get("duration_ms") or 0) / 1000 - played)
+            state = "▶" if np.get("is_playing") else "❚❚"
+            hint = f"{artists_of(item)} · ещё {fmt_time(left)}"
+            if box["next"]:
+                hint += f" · далее: {box['next']}"
+            items.append((f"{state} {item.get('name', '')}", hint))
+            actions.append("np")
+        last = load_json("last.json", None)
+        if isinstance(last, dict) and last.get("kind") in LAST_KINDS:
+            items.append(("↻ продолжить: " + fit(last.get("title", ""), 40), LAST_KINDS[last["kind"]]))
+            actions.append("resume")
+        wave = settings.get("wave", {})
+        wave_hint = " · ".join([dict((k, n) for k, n, _ in WAVE_CHARACTER).get(wave.get("character"), "♥ любимое"),
+                                dict(WAVE_MOOD).get(wave.get("mood"), "любое") + " настроение"])
+        items += [("◎  моя волна", wave_hint),
+                  ("●  spotify", "главная, поиск, плейлисты, пульт"),
+                  ("♪  audius", "полные песни без spotify"),
+                  ("◉  радио", "тысячи станций, жанры, избранное"),
+                  ("♫  мои файлы", "музыка и видео из «загрузок»"),
+                  ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
+                  ("⚙  настройки", "оформление, снег, папки, помощь"),
+                  ("✕  выход", "до встречи")]
+        actions += ["wave", "spotify", "audius", "radio", "files", "recs", "settings", "exit"]
+        built["actions"] = actions
+        return items, f"{greeting()} · {time.strftime('%H:%M')}"
+
+    chosen = "wave"
     with fullscreen():
-        while True:
-            items = [("◎  моя волна", "бесконечная музыка под тебя"),
-                     ("●  spotify", "поиск, плейлисты, пульт"),
-                     ("♪  audius", "полные песни без spotify"),
-                     ("◉  радио", "тысячи станций, жанры, избранное"),
-                     ("♫  мои файлы", "музыка и видео из «загрузок»"),
-                     ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
-                     ("⚙  настройки", "картинка, снег, папки, помощь"),
-                     ("✕  выход", "до встречи")]
-            IMAGE["mode"] = opts.mode
-            choice = menu("termplay", items, sel, "spotify · радио · музыка · видео", logo=True)
-            if choice is None or choice == 7:
-                return
-            sel = choice
-            try:
-                if choice == 0:
-                    wave_menu(opts, settings)
-                elif choice == 1:
-                    run_spotify(opts)
-                elif choice == 2:
-                    audius_menu(opts)
-                elif choice == 3:
-                    radio_menu(opts, settings)
-                elif choice == 4:
-                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
-                elif choice == 5:
-                    artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
-                    if artist:
-                        sp = get_spotify()
-                        show_recommendations(opts, artist, sp=sp if sp.cfg.get("refresh_token") else None)
-                elif choice == 6:
-                    settings_menu(opts, settings)
-            except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
-                if e.code not in (None, 0):
-                    show_message(str(e.code))
-            except KeyboardInterrupt:
-                pass
-            except Exception as e:
-                show_message(f"что-то пошло не так:\n{e}")
+        try:
+            while True:
+                IMAGE["mode"] = opts.mode
+                items, subtitle = build()
+                actions = built["actions"]
+                sel = actions.index(chosen) if chosen in actions else 0   # the same item, even if cards moved it
+                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build)
+                if choice is None:
+                    return
+                action = built["actions"][choice]
+                if action == "exit":
+                    return
+                chosen = action
+                try:
+                    if action == "np":
+                        SpotifyRemote(sp, opts).run()
+                    elif action == "resume":
+                        resume_last(opts, settings)
+                    elif action == "wave":
+                        wave_menu(opts, settings)
+                    elif action == "spotify":
+                        run_spotify(opts)
+                    elif action == "audius":
+                        audius_menu(opts)
+                    elif action == "radio":
+                        radio_menu(opts, settings)
+                    elif action == "files":
+                        browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                    elif action == "recs":
+                        artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
+                        if artist:
+                            show_recommendations(opts, artist, sp=sp if spotify_ready(sp) else None)
+                    elif action == "settings":
+                        settings_menu(opts, settings)
+                except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
+                    if e.code not in (None, 0):
+                        show_message(str(e.code))
+                except KeyboardInterrupt:
+                    pass
+                except Exception as e:
+                    show_message(f"что-то пошло не так:\n{e}")
+                if spotify_ready(sp) and not box.get("started"):
+                    box["started"] = True     # logged in just now: start watching Spotify
+                    threading.Thread(target=spotify_now, args=(sp, box, alive), daemon=True).start()
+        finally:
+            alive["on"] = False
 
 
 # ====================================================================== main
