@@ -17,7 +17,6 @@ Keys:  space pause | left/right seek 10s | n / p next / previous
 import argparse
 import array
 import base64
-import zlib
 import concurrent.futures
 import functools
 import hashlib
