@@ -1563,7 +1563,8 @@ def run_radio(opts):
 SPOTIFY_CFG = os.path.join(CONFIG_DIR, "spotify.json")
 SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
 SPOTIFY_SCOPES = ("user-read-playback-state user-modify-playback-state user-read-currently-playing "
-                  "playlist-read-private playlist-read-collaborative user-library-read")
+                  "playlist-read-private playlist-read-collaborative user-library-read "
+                  "user-read-recently-played user-top-read")
 
 
 def open_url(url):
@@ -1769,6 +1770,7 @@ class SpotifyRemote:
         self.art_shown = None
         self.art_wanted = threading.Event()
         self.redraw_static = True
+        self.started = False         # set when play() started something new
         self.spectrum_levels = [0.0] * 28
         last = load_json("spotify_last.json", None)
         if isinstance(last, dict) and last.get("item"):
@@ -2033,6 +2035,7 @@ class SpotifyRemote:
 
     def play(self, context_uri=None, uris=None, offset=0, item=None):
         """Start something new in Spotify; show it at once if we already know the song."""
+        self.started = True
         body = {"context_uri": context_uri} if context_uri else {"uris": uris}
         if context_uri and offset:
             body["offset"] = {"position": offset}
@@ -2315,19 +2318,308 @@ def show_recommendations(opts, artist, title="", sp=None):
 def run_spotify(opts):
     sp = Spotify()
     if opts.spotify_logout:
-        try:
-            os.remove(SPOTIFY_CFG)
-        except OSError:
-            pass
+        for name in ("spotify.json", "spotify_last.json", "spotify_home.json"):
+            try:
+                os.remove(os.path.join(CONFIG_DIR, name))
+            except OSError:
+                pass
         print("Вышел из Spotify (данные входа удалены).")
         return
     needed = set(SPOTIFY_SCOPES.split())
     if not sp.cfg.get("refresh_token") or not needed <= set(sp.cfg.get("scope", "").split()):
         with cooked():
             if sp.cfg.get("refresh_token"):
-                print("Чтобы открыть поиск и плейлисты, Spotify нужно разрешить ещё раз (один раз).\n")
+                print("Для главной страницы, поиска и плейлистов Spotify нужно разрешить ещё раз (один раз).\n")
             sp.login()
-    SpotifyRemote(sp, opts).run()
+    spotify_home(sp, opts)
+
+
+# ---------- Spotify home page
+
+def slim_track(t):
+    """Keep only what the screens need (the cache stays small)."""
+    album = t.get("album") or {}
+    return {"id": t.get("id"), "uri": t.get("uri"), "name": t.get("name"),
+            "duration_ms": t.get("duration_ms"),
+            "artists": [{"name": a.get("name")} for a in t.get("artists") or []],
+            "album": {"name": album.get("name"), "uri": album.get("uri"),
+                      "images": album.get("images") or []}}
+
+
+def load_home(sp):
+    """Everything for the home page, fetched in parallel. Sections Spotify refuses are left out."""
+    def get(path, params):
+        try:
+            code, body = sp.api("GET", path, params)
+            return body if code == 200 else None
+        except Exception:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        recent = pool.submit(get, "/me/player/recently-played", {"limit": 50})
+        lists = pool.submit(get, "/me/playlists", {"limit": 20})
+        artists = pool.submit(get, "/me/top/artists", {"limit": 10, "time_range": "short_term"})
+        tracks = pool.submit(get, "/me/top/tracks", {"limit": 10, "time_range": "short_term"})
+        recent, lists, artists, tracks = recent.result(), lists.result(), artists.result(), tracks.result()
+    sections = []
+    if recent:
+        seen, items = set(), []
+        for entry in recent.get("items") or []:
+            t = entry.get("track") or {}
+            album = t.get("album") or {}
+            if album.get("uri") and album["uri"] not in seen:
+                seen.add(album["uri"])
+                items.append({"label": album.get("name", ""), "hint": artists_of(t),
+                              "pic": small_image(album), "context_uri": album["uri"]})
+        if items:
+            sections.append({"title": "недавнее", "style": "grid", "items": items[:6]})
+    if lists is not None:
+        items = [{"label": "♥ любимые треки", "hint": "плейлист", "pic": None, "liked": True}]
+        for p in (lists.get("items") or []):
+            if p:
+                items.append({"label": p.get("name", ""), "hint": (p.get("owner") or {}).get("display_name", ""),
+                              "pic": small_image(p), "context_uri": p.get("uri")})
+        sections.append({"title": "твои плейлисты", "style": "grid", "items": items[:10]})
+    if artists and artists.get("items"):
+        sections.append({"title": "твои исполнители", "style": "grid", "items": [
+            {"label": a.get("name", ""), "hint": "исполнитель", "pic": small_image(a),
+             "context_uri": a.get("uri")} for a in artists["items"][:6]]})
+    if tracks and tracks.get("items"):
+        top = [slim_track(t) for t in tracks["items"] if t.get("uri")]
+        sections.append({"title": "часто слушаешь", "style": "list", "items": [
+            {"label": t["name"], "hint": artists_of(t), "pic": small_image(t["album"]),
+             "uris": [x["uri"] for x in top[i:]], "item": t} for i, t in enumerate(top)]})
+    return sections
+
+
+def greeting():
+    hour = time.localtime().tm_hour
+    return ("доброй ночи" if hour < 5 else "доброе утро" if hour < 12 else
+            "добрый день" if hour < 18 else "добрый вечер")
+
+
+HOME_BUTTONS = [("‹ назад", "esc"), ("⌕ поиск", "search"), ("▲", "up"), ("▼", "down"), ("ok ›", "enter")]
+
+
+def spotify_home(sp, opts):
+    """Spotify's home page: tiles with covers, your playlists, artists, top songs,
+    and a 'now playing' bar. Shows the saved page at once and refreshes it in the background."""
+    state = {"sections": load_json("spotify_home.json", []), "fresh": False, "np": None, "error": ""}
+    changed = threading.Event()
+    alive = {"on": True}
+
+    def refresh():
+        sections = load_home(sp)
+        if sections:
+            state["sections"] = sections
+            try:
+                save_json("spotify_home.json", sections)
+            except OSError:
+                pass
+        elif not state["sections"]:
+            state["error"] = "spotify не отдал главную. поиск ⌕ и плеер всё равно работают."
+        state["fresh"] = True
+        changed.set()
+
+    def now_playing():
+        while alive["on"]:
+            try:
+                code, body = sp.api("GET", "/me/player")
+                new = body if code == 200 and body and body.get("item") else None
+                if (new or {}).get("item", {}).get("id") != (state["np"] or {}).get("item", {}).get("id") \
+                        or bool((new or {}).get("is_playing")) != bool((state["np"] or {}).get("is_playing")):
+                    state["np"] = new
+                    changed.set()
+            except Exception:
+                pass
+            for _ in range(30):
+                if not alive["on"]:
+                    return
+                time.sleep(0.1)
+
+    threading.Thread(target=refresh, daemon=True).start()
+    threading.Thread(target=now_playing, daemon=True).start()
+    with fullscreen():
+        try:
+            _home_loop(sp, opts, state, changed)
+        finally:
+            alive["on"] = False
+
+
+def _home_loop(sp, opts, state, changed):
+    buttons = Buttons(HOME_BUTTONS, gap=2)
+    selected, offset, size = 0, 0, None
+    dirty = True
+    if True:
+        while True:
+            if term_size() != size:
+                size = term_size()
+                clear_screen()
+                dirty = True
+            if changed.is_set() or thumbs_ready.is_set():
+                changed.clear()
+                thumbs_ready.clear()
+                dirty = True
+            cols, rows = size
+            # ---- lay the page out: (y, height, kind, payload)
+            blocks, order, y = [], [], 0
+            tile_w = max(12, (cols - 5) // 2)
+            for sec in state["sections"]:
+                blocks.append((y, 2, "header", sec["title"]))
+                y += 2
+                items = sec["items"]
+                if sec["style"] == "grid" and cols >= 34:
+                    for i in range(0, len(items), 2):
+                        pair = items[i:i + 2]
+                        blocks.append((y, 4, "grid", pair))
+                        order += [(y, it) for it in pair]
+                        y += 4
+                else:
+                    for it in items:
+                        blocks.append((y, 4, "list", it))
+                        order.append((y, it))
+                        y += 4
+            top, bottom = 5, rows - 5                     # page area on screen
+            view_h = max(4, bottom - top + 1)
+            if order:
+                selected = max(0, min(selected, len(order) - 1))
+                sel_y = order[selected][0]
+                if sel_y - 2 < offset:
+                    offset = max(0, sel_y - 2)
+                elif sel_y + 4 > offset + view_h:
+                    offset = sel_y + 4 - view_h
+            chosen = order[selected][1] if order else None
+            if dirty:
+                dirty = False
+                np = state["np"]
+                put(1, f" ‹{' ' * max(1, cols - 12)}spotify ", DIM)
+                put(2, "")
+                put(3, " " + greeting(), WHITE)
+                put(4, "" if state["fresh"] or not state["sections"] else " " + DARK + "обновляю…", "")
+                hit = {}
+                for r in range(top, bottom + 1):
+                    put(r, "")
+                for by, bh, kind, payload in blocks:
+                    sy = top + by - offset
+                    if sy + bh - 1 < top or sy > bottom:
+                        continue
+                    if kind == "header":
+                        if top <= sy <= bottom:
+                            put(sy, " " + payload, CSI + "1;38;5;250m")
+                        continue
+                    if sy < top or sy + 2 > bottom:
+                        continue                     # only whole tiles are shown
+                    tiles = payload if kind == "grid" else [payload]
+                    for n, it in enumerate(tiles):
+                        x0 = 2 + n * (tile_w + 1) if kind == "grid" else 2
+                        width = (tile_w if kind == "grid" else cols - 3) - THUMB_W - 2
+                        is_sel = it is chosen
+                        for r in range(3):
+                            if top <= sy + r <= bottom:
+                                for x in range(x0, x0 + (tile_w if kind == "grid" else cols - 3)):
+                                    hit[(x, sy + r)] = it
+                        if top <= sy and sy + 2 <= bottom:
+                            img = get_thumb(it["pic"], THUMB_W, THUMB_H) if it.get("pic") else False
+                            if img:
+                                draw_rgb(img, THUMB_W, THUMB_H, top=sy, left=x0, mode=IMAGE["mode"])
+                            else:
+                                mark = "♥" if it.get("liked") else "♪"
+                                sys.stdout.write(f"{CSI}{sy};{x0}H{DARK}· ·· ·{CSI}{sy + 1};{x0}H{DIM}  {mark}   "
+                                                 f"{CSI}{sy + 2};{x0}H{DARK}· ·· ·{CSI}0m")
+                        tx = x0 + THUMB_W + 1
+                        label_style = WHITE if is_sel else GREY
+                        if top <= sy + 0 <= bottom:
+                            sys.stdout.write(f"{CSI}{sy};{tx}H{label_style}{fit(it['label'], width)}{CSI}0m")
+                        if top <= sy + 1 <= bottom:
+                            sys.stdout.write(f"{CSI}{sy + 1};{tx}H{GREY if is_sel else DARK}"
+                                             f"{fit(it.get('hint') or '', width)}{CSI}0m")
+                        if is_sel and top <= sy + 2 <= bottom:
+                            sys.stdout.write(f"{CSI}{sy + 2};{tx}H{WHITE}{'─' * min(width, 6)}{CSI}0m")
+                        for r in range(3):           # tell the snow where the tiles are
+                            _lines.pop(sy + r, None)
+                            _occupied.setdefault(sy + r, []).append((x0, x0 + THUMB_W + 1 + width))
+                if not state["sections"]:
+                    put(top + 2, center(state["error"] or "загружаю главную…", cols - 1), DIM)
+                # ---- now playing bar
+                put(rows - 4, " " + "─" * (cols - 2), DARK)
+                if np:
+                    item = np["item"]
+                    icon = "❚❚" if np.get("is_playing") else " ▶ "
+                    put(rows - 3, f"  {WHITE}{fit(item.get('name', ''), cols - 10)}"
+                                  f"{CSI}{rows - 3};{cols - 4}H{WHITE}{icon}")
+                    put(rows - 2, f"  {DIM}{fit(artists_of(item), cols - 10)}"
+                                  f"{CSI}{rows - 2};{cols - 6}H{DARK}плеер ›")
+                else:
+                    put(rows - 3, "  " + DARK + "сейчас ничего не играет", "")
+                    put(rows - 2, "  " + DARK + "открой плеер: ›", "")
+                buttons.draw(rows, cols)
+                sys.stdout.flush()
+            SNOW.tick()
+            ev = read_event(0.07 if SNOW.on else 0.25)
+            if ev is None:
+                continue
+            action = None
+            if isinstance(ev, tuple) and ev[0] == "tap":
+                x, y = ev[1], ev[2]
+                key = buttons.hit(x, y)
+                if key:
+                    ev = key
+                elif y <= 2 and x <= 6:
+                    ev = "esc"
+                elif y in (rows - 3, rows - 2):
+                    if x >= cols - 6 and y == rows - 3 and state["np"]:
+                        ev = "pause"
+                    else:
+                        ev = "player"
+                elif (x, y) in hit:
+                    action = hit[(x, y)]
+                else:
+                    continue
+            if isinstance(ev, tuple) and ev[0] == "char":
+                ev = {"q": "esc", "й": "esc", "/": "search", "k": "up", "j": "down",
+                      "p": "player", " ": "pause"}.get(ev[1])
+            dirty = True
+            if ev in ("up", "wheelup"):
+                selected = max(0, selected - 1)
+            elif ev in ("down", "wheeldown"):
+                selected = min(max(0, len(order) - 1), selected + 1)
+            elif ev in ("esc", "left", "backspace"):
+                return
+            elif ev in ("enter", "right") and chosen:
+                action = chosen
+            elif ev == "pause" and state["np"]:
+                playing = state["np"].get("is_playing")
+                state["np"]["is_playing"] = not playing
+                threading.Thread(target=sp.api, args=("PUT", "/me/player/pause" if playing
+                                                      else "/me/player/play"), daemon=True).start()
+            elif ev in ("player", "search"):
+                remote = SpotifyRemote(sp, opts)
+                if ev == "search":
+                    remote.search()
+                    if not remote.started:
+                        clear_screen()
+                        continue
+                remote.run()
+                clear_screen()
+                continue
+            if action:
+                if order:
+                    selected = next((i for i, (_, it) in enumerate(order) if it is action), selected)
+                remote = SpotifyRemote(sp, opts)
+                if action.get("liked"):
+                    liked = remote.api_list("/me/tracks", {"limit": 50}, "items")
+                    tracks = [x["track"] for x in liked or [] if x.get("track")]
+                    if not tracks:
+                        if liked is not None:
+                            show_message("пока нет любимых треков")
+                        clear_screen()
+                        continue
+                    remote.play(uris=[t["uri"] for t in tracks if t.get("uri")], item=tracks[0])
+                elif action.get("context_uri"):
+                    remote.play(context_uri=action["context_uri"])
+                elif action.get("uris"):
+                    remote.play(uris=action["uris"], item=action.get("item"))
+                remote.run()
+                clear_screen()
 
 
 # ====================================================================== menus (the interface)
