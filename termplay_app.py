@@ -265,6 +265,8 @@ def clear_screen():
     _occupied.clear()
     if "SNOW" in globals():
         SNOW.forget()
+    if "MASCOT" in globals():
+        MASCOT.forget()
     sys.stdout.write(CSI + "2J")
 
 
@@ -338,6 +340,7 @@ UI_OPTIONS = [   # key, name in the menu, [(value, how it is shown)]
     ("menu_wave", "волна в главном меню", [("on", "показывать"), ("off", "скрыть")]),
     ("show_next", "«далее» внизу плеера", [("on", "показывать"), ("off", "скрыть")]),
     ("show_volume", "громкость в плеере", [("on", "показывать"), ("off", "скрыть")]),
+    ("mascot", "талисман-кошечка", [("on", "показывать"), ("off", "скрыть")]),
 ]
 UI_DEFAULTS = {key: values[0][0] for key, _, values in UI_OPTIONS}
 UI_DEFAULTS.update(wave_h="3", title="t e r m p l a y", name="")
@@ -891,6 +894,225 @@ class Snow:
 
 
 SNOW = Snow()
+
+
+# ---------- the mascot: an original pixel cat-eared girl who lives in the corner of the menus
+# (silver hair, blue scarf, navy jacket, sneakers). Rows are the left half; the right is a mirror.
+
+MASCOT_PALETTE = {
+    ".": None, "k": (30, 30, 44), "h": (218, 222, 232), "H": (168, 174, 194), "p": (238, 170, 186),
+    "s": (253, 230, 216), "S": (236, 202, 190), "b": (96, 188, 242), "B": (52, 128, 206),
+    "n": (42, 48, 108), "N": (28, 32, 74), "j": (226, 232, 244), "w": (255, 255, 255),
+    "g": (38, 38, 48), "o": (238, 240, 246), "c": (68, 128, 226), "e": (86, 156, 238), "E": (30, 60, 140),
+    "m": (200, 92, 104), "r": (246, 160, 170), "z": (160, 200, 255),
+}
+MASCOT_HALF = [
+    "..kk......",
+    ".khpk.....",
+    ".khppkkkkk",
+    ".khhhhhhhh",
+    "khhhhhhhhh",
+    "khhhhhhhhh",
+    "khhhhhhhhh",
+    "khhhHhhhHh",
+    "khhHsHhHss",
+    "khHsssHsss",
+    "khHsssssss",
+    "khhsssssss",
+    "khhsssssss",
+    "khhsssssss",
+    "kHhsssssss",
+    "kHhSssssss",
+    ".kHkSsssss",
+    "..kkkbbbbb",
+    "..kbbBbbbb",
+    ".knnbbBjww",
+    "knnnnBjwww",
+    "knjnnnjwww",
+    "knnnnnjwww",
+    "kskNnnnggg",
+    ".kkggggggg",
+    "...kgggggg",
+    "....kssk..",
+    "....kssk..",
+    "...kcook..",
+    "...kooook.",
+]
+MASCOT_W, MASCOT_H = 20, len(MASCOT_HALF)
+MASCOT_EYES = (4, 13)          # left x of each 3x3 eye, rows 11-13
+
+
+def _mascot_base():
+    return [list(r + r[::-1]) for r in MASCOT_HALF]
+
+
+def _mascot_face(grid, kind="open", look=0, mouth="smile"):
+    for n, x0 in enumerate(MASCOT_EYES):
+        mirror = n == 1
+        cells = [["s"] * 3 for _ in range(3)]
+        if kind == "open":
+            pupil = 1 + look                       # -1 left, 0 middle, 1 right
+            cells[0] = ["E", "E", "E"]
+            cells[1] = ["e", "e", "e"]
+            cells[2] = ["e", "e", "e"]
+            cells[1][pupil] = cells[2][pupil] = "E"
+            cells[1][(pupil + 1) % 3 if look <= 0 else (pupil - 1) % 3] = "w"
+        elif kind == "blink":
+            cells[2] = ["k", "k", "k"]
+        elif kind == "happy":                       # ^ ^
+            cells[1] = ["s", "k", "s"]
+            cells[2] = ["k", "s", "k"]
+        elif kind == "squint":                      # > <
+            rows = [["k", "s", "s"], ["s", "k", "k"], ["k", "s", "s"]]
+            cells = [r[::-1] for r in rows] if mirror else rows
+        for r in range(3):
+            for c in range(3):
+                grid[11 + r][x0 + c] = cells[r][c]
+    grid[14][3], grid[14][16] = "r", "r"           # blush
+    if mouth == "smile":
+        grid[16][9], grid[16][10] = "m", "m"
+    elif mouth == "open":
+        grid[15][9], grid[15][10], grid[16][9], grid[16][10] = "m", "m", "m", "m"
+    elif mouth == "o":
+        grid[16][9] = "m"
+    return grid
+
+
+
+MASCOT_PHRASES = ["мяу ♪", "хорошая музыка!", "давай волну?", "я тут посижу", "ещё песенку?",
+                  "люблю этот плеер", "снег бы…", "не забывай отдыхать", "♪ ♫ ♪", "ты молодец"]
+
+
+class Mascot:
+    """Lives in the bottom-right corner of the menus: blinks, follows your taps with her eyes,
+    sways to music, sneezes, falls asleep when nothing happens, says little things."""
+    ROWS = (MASCOT_H + 2) // 2          # 16 text rows (one spare pixel row for swaying)
+
+    def __init__(self):
+        self.music = False
+        self.last_poke = time.monotonic()
+        self.look, self.look_until = 0, 0.0
+        self.mood, self.mood_until = "", 0.0       # happy / sneeze / sneeze-pre
+        self.next_blink = time.monotonic() + 3
+        self.next_event = time.monotonic() + random.uniform(25, 50)
+        self.bubble, self.bubble_until = "", 0.0
+        self.drawn = {}                  # row -> the line put() left there when we drew
+        self.last_frame = None
+        self.x0 = self.y0 = 0
+
+    @property
+    def on(self):
+        return UI.get("mascot", "on") == "on"
+
+    def say(self, text, seconds=3.0):
+        self.bubble, self.bubble_until = text, time.monotonic() + seconds
+
+    def poke(self):
+        """Any key or tap: wake up."""
+        if time.monotonic() - self.last_poke > 45:
+            self.mood, self.mood_until = "happy", time.monotonic() + 1.2
+            self.say("ой, привет!", 2)
+        self.last_poke = time.monotonic()
+
+    def saw_tap(self, x, y):
+        self.poke()
+        if self.contains(x, y):
+            self.mood, self.mood_until = "happy", time.monotonic() + 1.5
+            self.say(random.choice(["мяу!", "хи-хи", "щекотно!", "♥"]), 2)
+            return True
+        middle = self.x0 + MASCOT_W // 2
+        self.look = -1 if x < middle - 3 else 1 if x > middle + 3 else 0
+        self.look_until = time.monotonic() + 3
+        return False
+
+    def cheer(self, text="♥"):
+        self.mood, self.mood_until = "happy", time.monotonic() + 1.5
+        self.say(text, 2)
+
+    def contains(self, x, y):
+        return self.x0 <= x < self.x0 + MASCOT_W and self.y0 <= y < self.y0 + self.ROWS
+
+    def frame(self, now):
+        asleep = now - self.last_poke > 60
+        if self.mood and now > self.mood_until:
+            if self.mood == "sneeze-pre":                 # >_< … then: апчхи!
+                self.mood, self.mood_until = "sneeze", now + 1.0
+                self.say("апчхи!", 1.5)
+            else:
+                self.mood = ""
+        if now > self.next_event and not asleep:
+            self.next_event = now + random.uniform(35, 80)
+            if random.random() < 0.35:
+                self.mood, self.mood_until = "sneeze-pre", now + 0.6
+            else:
+                self.say(random.choice(MASCOT_PHRASES + (["❄ снежок!"] if SNOW.on else [])), 3)
+        grid = _mascot_base()
+        if asleep:
+            _mascot_face(grid, "blink", mouth="o")
+            if int(now) % 3 == 0 and not self.bubble:
+                self.say("z z z", 1.5)
+        elif self.mood == "happy":
+            _mascot_face(grid, "happy", mouth="open")
+        elif self.mood in ("sneeze", "sneeze-pre"):
+            _mascot_face(grid, "squint", mouth="open" if self.mood == "sneeze" else "o")
+        elif now > self.next_blink:
+            _mascot_face(grid, "blink")
+            if now > self.next_blink + 0.15:
+                self.next_blink = now + random.uniform(2.5, 6)
+        else:
+            _mascot_face(grid, "open", look=self.look if now < self.look_until else 0)
+        sway = 1 if self.music and not asleep and int(now * 2.2) % 2 else 0
+        rows = [["."] * MASCOT_W] * (1 + sway) + grid + [["."] * MASCOT_W] * (1 - sway)
+        return rows
+
+    def tick(self, top_limit=1):
+        """Draw her (only the rows that changed or that other drawing wiped)."""
+        if not self.on:
+            return
+        cols, rows = term_size()
+        if cols < 44 or rows < 30:
+            return
+        now = time.monotonic()
+        self.x0, self.y0 = cols - MASCOT_W, rows - 2 - self.ROWS
+        if self.y0 < top_limit:
+            return
+        grid = self.frame(now)
+        rgb = bytearray()
+        for row in grid:
+            for ch in row:
+                rgb += bytes(MASCOT_PALETTE.get(ch) or (0, 0, 0))
+        lines = rgb_rows(bytes(rgb), MASCOT_W, len(grid), "color")
+        frame_changed = lines != self.last_frame
+        self.last_frame = lines
+        out = []
+        for i, line in enumerate(lines):
+            r = self.y0 + i
+            if frame_changed or self.drawn.get(r) != _lines.get(r):
+                out.append(f"{CSI}{r};{self.x0}H{line}")
+                self.drawn[r] = _lines.get(r)
+            spans = _occupied.setdefault(r, [])
+            if (self.x0, cols) not in spans:
+                spans.append((self.x0, cols))
+        # the speech bubble, just above her head
+        br = self.y0 - 1
+        text = f"« {self.bubble} »" if self.bubble and now < self.bubble_until else ""
+        key = ("bubble", text)
+        if self.drawn.get(br) != (key, _lines.get(br)):
+            width = disp_width(text)
+            out.append(f"{CSI}{br};{max(1, cols - 22)}H{CSI}0m{' ' * 22}")
+            if text:
+                out.append(f"{CSI}{br};{max(1, cols - width - 1)}H{CSI}38;5;189m{text}{CSI}0m")
+            self.drawn[br] = (key, _lines.get(br))
+        if out:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+
+    def forget(self):
+        self.drawn.clear()
+        self.last_frame = None
+
+
+MASCOT = Mascot()
 
 
 # ====================================================================== pictures
@@ -3753,10 +3975,14 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=N
                 put(5 + i, f"{CSI}{5 + i};3H{line}")
             sys.stdout.flush()
         SNOW.tick()
-        ev = read_event(0.07 if show_logo or SNOW.on else 0.3)
+        MASCOT.tick(list_top)
+        ev = read_event(0.07 if show_logo or SNOW.on or MASCOT.on else 0.3)
         if ev is None:
             continue
+        MASCOT.poke()
         if isinstance(ev, tuple) and ev[0] == "tap":
+            if MASCOT.saw_tap(ev[1], ev[2]):
+                continue                     # she was petted
             button = buttons.hit(ev[1], ev[2])
             if button:
                 ev = button
@@ -4173,6 +4399,7 @@ def main_menu(opts):
     def now_card():
         """What Spotify plays: cover, name, artist, time left and the next song."""
         np = box["np"]
+        MASCOT.music = bool(np and np.get("is_playing"))     # she sways when music plays
         if not np:
             return None
         item = np["item"]
