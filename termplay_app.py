@@ -266,8 +266,6 @@ def clear_screen():
     _occupied.clear()
     if "SNOW" in globals():
         SNOW.forget()
-    if "MASCOT" in globals():
-        MASCOT.forget()
     sys.stdout.write(CSI + "2J")
 
 
@@ -341,7 +339,6 @@ UI_OPTIONS = [   # key, name in the menu, [(value, how it is shown)]
     ("menu_wave", "волна в главном меню", [("on", "показывать"), ("off", "скрыть")]),
     ("show_next", "«далее» внизу плеера", [("on", "показывать"), ("off", "скрыть")]),
     ("show_volume", "громкость в плеере", [("on", "показывать"), ("off", "скрыть")]),
-    ("mascot", "талисман-кошечка", [("on", "показывать"), ("off", "скрыть")]),
 ]
 UI_DEFAULTS = {key: values[0][0] for key, _, values in UI_OPTIONS}
 UI_DEFAULTS.update(wave_h="3", title="t e r m p l a y", name="")
@@ -897,228 +894,6 @@ class Snow:
 SNOW = Snow()
 
 
-# ---------- the mascot: an original pixel cat-eared girl who lives on the main screen
-
-_MASCOT_CACHE = {}
-
-
-def _mascot_data():
-    """The packed pictures live in termplay_mascot.py (loaded only when she is shown)."""
-    import termplay_mascot
-    return termplay_mascot
-
-
-def _shrink(src, sw, sh, w, h):
-    """Area-average an RGB picture to w x h (every new pixel = the average of its area)."""
-    out = bytearray(w * h * 3)
-    xs = [(x * sw // w, max(x * sw // w + 1, (x + 1) * sw // w)) for x in range(w)]
-    for y in range(h):
-        sy0, sy1 = y * sh // h, max(y * sh // h + 1, (y + 1) * sh // h)
-        for x, (sx0, sx1) in enumerate(xs):
-            r = g = b = n = 0
-            for sy in range(sy0, sy1):
-                i = (sy * sw + sx0) * 3
-                for _ in range(sx0, sx1):
-                    r += src[i]
-                    g += src[i + 1]
-                    b += src[i + 2]
-                    n += 1
-                    i += 3
-            o = (y * w + x) * 3
-            out[o], out[o + 1], out[o + 2] = r // n, g // n, b // n
-    return bytes(out)
-
-
-def _full_pose(pose):
-    """A pose at full size as RGB (unpacked from the shared palette once)."""
-    key = ("full", pose)
-    if key not in _MASCOT_CACHE:
-        data = _mascot_data()
-        pal = data.PALETTE
-        idx = zlib.decompress(base64.b64decode(data.POSES[pose]))
-        _MASCOT_CACHE[key] = b"".join(pal[i * 3:i * 3 + 3] for i in idx)
-    return _MASCOT_CACHE[key]
-
-
-def mascot_picture(pose, w, h):
-    """A pose shrunk to w x h: RGB bytes (made once per size)."""
-    key = ("pose", pose, w, h)
-    if key not in _MASCOT_CACHE:
-        fw, fh = _mascot_data().SIZE
-        _MASCOT_CACHE[key] = _shrink(_full_pose(pose), fw, fh, w, h)
-    return _MASCOT_CACHE[key]
-
-
-def mascot_warm_up(w, h):
-    """Prepare every pose for this screen in the background, so she never stutters."""
-    def work():
-        try:
-            for pose in _mascot_data().POSES:
-                mascot_picture(pose, w, h)
-        except Exception:
-            pass
-    threading.Thread(target=work, daemon=True).start()
-
-
-MASCOT_PHRASES = ["мяу ♪", "хорошая музыка!", "давай волну?", "я тут посижу", "ещё песенку?",
-                  "люблю этот плеер", "снег бы…", "не забывай отдыхать", "♪ ♫ ♪", "ты молодец"]
-MASCOT_IDLE = ["stand", "stand", "behind", "behind", "thinking", "heart", "shy", "blush", "peace", "grumpy"]
-MASCOT_HAPPY = ["shy", "heart", "excited", "cheer", "blush", "peace"]
-MASCOT_SAYS = {"thinking": "хм…", "grumpy": "хмпф!", "heart": "♥", "excited": "ура!", "cheer": "♪"}
-
-
-class Mascot:
-    """Lives on the main screen, as big as fits. She changes poses by herself (thinks, hides her
-    hands, shows a heart, peace sign…), waves when you come back, listens to music in headphones,
-    stretches before falling asleep, reacts when you tap her, says little things."""
-
-    def __init__(self):
-        now = time.monotonic()
-        self.music = False
-        self.last_poke = now
-        self.pose, self.pose_until, self.next_pose = "wave", now + 2.4, now + 18
-        self.idle_pose = "stand"
-        self.next_event = now + random.uniform(25, 50)
-        self.bubble, self.bubble_until = "", 0.0
-        self.drawn = {}
-        self.last_frame = None
-        self.x0 = self.y0 = 0
-        self.w = self.rows_used = 0
-
-    @property
-    def on(self):
-        return UI.get("mascot", "on") == "on"
-
-    def say(self, text, seconds=3.0):
-        self.bubble, self.bubble_until = text, time.monotonic() + seconds
-
-    def set_pose(self, pose, seconds):
-        self.pose, self.pose_until = pose, time.monotonic() + seconds
-
-    def poke(self):
-        """Any key or tap: wake up (and wave)."""
-        now = time.monotonic()
-        if now - self.last_poke > 45:
-            self.set_pose("wave", 2.4)
-            self.say("ой, привет!", 2)
-        self.last_poke = now
-
-    def saw_tap(self, x, y):
-        self.poke()
-        if self.contains(x, y):
-            pose = random.choice(MASCOT_HAPPY)
-            self.set_pose(pose, 2.6)
-            self.say(random.choice(["мяу!", "хи-хи", "щекотно!", "♥", "ня!"]), 2)
-            return True
-        return False
-
-    def cheer(self, text="♥"):
-        self.set_pose(random.choice(["heart", "excited", "cheer"]), 2.2)
-        self.say(text, 2)
-
-    def contains(self, x, y):
-        return self.x0 <= x < self.x0 + self.w and self.y0 <= y < self.y0 + self.rows_used
-
-    def current_pose(self, now):
-        """Which picture to show now (also runs her sayings and her own pose changes)."""
-        idle = now - self.last_poke
-        if now > self.next_event and idle < 60:
-            self.next_event = now + random.uniform(35, 80)
-            if random.random() < 0.3:
-                self.set_pose("shy", 1.6)
-                self.say("апчхи!", 1.6)
-            else:
-                self.say(random.choice(MASCOT_PHRASES + (["❄ снежок!"] if SNOW.on else [])), 3)
-        if now > self.next_pose and now > self.pose_until:
-            self.next_pose = now + random.uniform(15, 35)
-            if self.music and random.random() < 0.6:
-                self.idle_pose = "phones"
-            else:
-                self.idle_pose = random.choice(MASCOT_IDLE)
-                if self.idle_pose in MASCOT_SAYS and random.random() < 0.5:
-                    self.say(MASCOT_SAYS[self.idle_pose], 2)
-        if idle > 60:                                    # asleep: eyes closed, in her headphones
-            if int(now) % 3 == 0 and not self.bubble:
-                self.say("z z z", 1.5)
-            return "phones"
-        if idle > 52:
-            return "stretch"                             # a big stretch before falling asleep
-        pose = self.pose if now < self.pose_until else self.idle_pose
-        if pose == "phones" and not self.music and idle < 52:
-            pose = "stand" if self.idle_pose == "phones" else pose
-        if pose == "wave":
-            pose = "wave_a" if int(now * 3) % 2 else "wave_b"
-        return pose
-
-    def tick(self, top_limit=1, text_width=48):
-        """Draw her as big as fits right of the menu (only rows that changed or got wiped)."""
-        if not self.on:
-            return
-        cols, rows = term_size()
-        now = time.monotonic()
-        try:
-            fw, fh = _mascot_data().SIZE
-        except ImportError:
-            return
-        avail_w = cols - text_width
-        avail_rows = rows - 3 - top_limit
-        h = min(fh, avail_rows * 2 - 2)
-        w = h * fw // fh
-        if w > avail_w:
-            w = avail_w
-            h = w * fh // fw
-        h -= h % 2
-        if w < 18 or h < 34:
-            return                                       # not enough room: she hides
-        if (w, h) != getattr(self, "warm", None):
-            self.warm = (w, h)
-            mascot_warm_up(w, h)
-        self.w, self.rows_used = w, (h + 2) // 2
-        self.x0 = cols - w - max(0, (avail_w - w) // 2 - 2)
-        self.y0 = rows - 2 - self.rows_used
-        if not getattr(self, "greeted", False):       # she waves when she appears
-            self.greeted = True
-            self.set_pose("wave", 2.6)
-            self.say("привет!", 2)
-        pose = self.current_pose(now)
-        sway = 1 if self.music and now - self.last_poke < 60 and int(now * 2.2) % 2 else 0
-        blank = b"\0\0\0" * w
-        rgb = blank * (1 + sway) + mascot_picture(pose, w, h) + blank * (1 - sway)
-        lines = rgb_rows(rgb, w, h + 2, "color")
-        frame_changed = lines != self.last_frame
-        self.last_frame = lines
-        out = []
-        for i, line in enumerate(lines):
-            r = self.y0 + i
-            if frame_changed or self.drawn.get(r) != _lines.get(r):
-                out.append(f"{CSI}{r};{self.x0}H{line}")
-                self.drawn[r] = _lines.get(r)
-            spans = _occupied.setdefault(r, [])
-            if (self.x0, cols) not in spans:
-                spans.append((self.x0, cols))
-        for r in list(self.drawn):                      # rows she left (she got smaller or moved)
-            if isinstance(r, int) and not (self.y0 - 1 <= r < self.y0 + len(lines)):
-                self.drawn.pop(r, None)
-        # the speech bubble, just above her head
-        br = self.y0 - 1
-        text = f"« {self.bubble} »" if self.bubble and now < self.bubble_until else ""
-        key = ("bubble", text)
-        if self.drawn.get(br) != (key, _lines.get(br)):
-            width = disp_width(text)
-            out.append(f"{CSI}{br};{max(1, cols - 22)}H{CSI}0m{' ' * 22}")
-            if text:
-                out.append(f"{CSI}{br};{max(1, cols - width - 1)}H{CSI}38;5;189m{text}{CSI}0m")
-            self.drawn[br] = (key, _lines.get(br))
-        if out:
-            sys.stdout.write("".join(out))
-            sys.stdout.flush()
-
-    def forget(self):
-        self.drawn.clear()
-        self.last_frame = None
-
-
-MASCOT = Mascot()
 
 
 # ====================================================================== pictures
@@ -3850,7 +3625,7 @@ THUMB_W, THUMB_H = 6, 6        # 6 cells wide x 3 rows tall = a little square pi
 CARD_PIC = 10      # the "now playing" card: a 10 x 5 cell cover
 
 
-def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=None, mascot=False):
+def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=None):
     """Minimal black-and-white list. items = [(label, hint)] or [(label, hint, picture)],
     where picture is a file path or a link to an image (shown in pixels next to the item).
     refresh() (optional) returns fresh (items, subtitle) — called about once a second.
@@ -3981,15 +3756,9 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=N
                 put(5 + i, f"{CSI}{5 + i};3H{line}")
             sys.stdout.flush()
         SNOW.tick()
-        if mascot:
-            MASCOT.tick(card_top if card_data else list_top)
-        ev = read_event(0.07 if show_logo or SNOW.on or (mascot and MASCOT.on) else 0.3)
+        ev = read_event(0.07 if show_logo or SNOW.on else 0.3)
         if ev is None:
             continue
-        if mascot:
-            MASCOT.poke()
-            if isinstance(ev, tuple) and ev[0] == "tap" and MASCOT.on and MASCOT.saw_tap(ev[1], ev[2]):
-                continue                     # she was petted
         if isinstance(ev, tuple) and ev[0] == "tap":
             button = buttons.hit(ev[1], ev[2])
             if button:
@@ -4407,7 +4176,6 @@ def main_menu(opts):
     def now_card():
         """What Spotify plays: cover, name, artist, time left and the next song."""
         np = box["np"]
-        MASCOT.music = bool(np and np.get("is_playing"))     # she sways when music plays
         if not np:
             return None
         item = np["item"]
@@ -4429,8 +4197,7 @@ def main_menu(opts):
                 items, subtitle = build()
                 actions = built["actions"]
                 sel = actions.index(chosen) if chosen in actions else 0   # the same item, even if cards moved it
-                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build, card=now_card,
-                              mascot=True)
+                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build, card=now_card)
                 if choice is None:
                     return
                 action = "np" if choice == -1 else built["actions"][choice]
