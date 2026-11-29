@@ -908,103 +908,53 @@ def _mascot_data():
     return termplay_mascot
 
 
-def _shrink(src, sw, sh, w, h, ch):
-    """Area-average an image (ch = 3 for RGB, 4 for RGBA with soft edges) to w x h."""
-    out = bytearray(w * h * ch)
+def _shrink(src, sw, sh, w, h):
+    """Area-average an RGB picture to w x h (every new pixel = the average of its area)."""
+    out = bytearray(w * h * 3)
     xs = [(x * sw // w, max(x * sw // w + 1, (x + 1) * sw // w)) for x in range(w)]
     for y in range(h):
         sy0, sy1 = y * sh // h, max(y * sh // h + 1, (y + 1) * sh // h)
         for x, (sx0, sx1) in enumerate(xs):
-            acc = [0] * ch
-            n = alpha = 0
+            r = g = b = n = 0
             for sy in range(sy0, sy1):
-                row = sy * sw
-                for sx in range(sx0, sx1):
-                    i = (row + sx) * ch
-                    if ch == 4:                     # colours weighted by how visible they are
-                        a = src[i + 3]
-                        alpha += a
-                        acc[0] += src[i] * a
-                        acc[1] += src[i + 1] * a
-                        acc[2] += src[i + 2] * a
-                    else:
-                        acc[0] += src[i]
-                        acc[1] += src[i + 1]
-                        acc[2] += src[i + 2]
+                i = (sy * sw + sx0) * 3
+                for _ in range(sx0, sx1):
+                    r += src[i]
+                    g += src[i + 1]
+                    b += src[i + 2]
                     n += 1
-            o = (y * w + x) * ch
-            if ch == 4:
-                if alpha:
-                    out[o], out[o + 1], out[o + 2] = acc[0] // alpha, acc[1] // alpha, acc[2] // alpha
-                    out[o + 3] = alpha // n
-            else:
-                out[o], out[o + 1], out[o + 2] = acc[0] // n, acc[1] // n, acc[2] // n
+                    i += 3
+            o = (y * w + x) * 3
+            out[o], out[o + 1], out[o + 2] = r // n, g // n, b // n
     return bytes(out)
 
 
-def _scaled_pose(pose, w, h):
+def _full_pose(pose):
+    """A pose at full size as RGB (unpacked from the shared palette once)."""
+    key = ("full", pose)
+    if key not in _MASCOT_CACHE:
+        data = _mascot_data()
+        pal = data.PALETTE
+        idx = zlib.decompress(base64.b64decode(data.POSES[pose]))
+        _MASCOT_CACHE[key] = b"".join(pal[i * 3:i * 3 + 3] for i in idx)
+    return _MASCOT_CACHE[key]
+
+
+def mascot_picture(pose, w, h):
+    """A pose shrunk to w x h: RGB bytes (made once per size)."""
     key = ("pose", pose, w, h)
     if key not in _MASCOT_CACHE:
-        data = _mascot_data()
-        fw, fh = data.SIZE
-        _MASCOT_CACHE[key] = _shrink(zlib.decompress(base64.b64decode(data.POSES[pose])), fw, fh, w, h, 3)
-    return _MASCOT_CACHE[key]
-
-
-def _scaled_face(face, w, h):
-    """(x, y, width, height, RGBA) of the face, in the shrunk picture's pixels."""
-    key = ("face", face, w, h)
-    if key not in _MASCOT_CACHE:
-        data = _mascot_data()
-        fw, fh = data.SIZE
-        x0, y0, cw, ch, packed = data.FACES[face]
-        tx0, ty0 = x0 * w // fw, y0 * h // fh
-        tx1, ty1 = -(-(x0 + cw) * w // fw), -(-(y0 + ch) * h // fh)
-        # grow the crop to the matching full-size box, then shrink it
-        bx0, by0, bx1, by1 = tx0 * fw // w, ty0 * fh // h, min(fw, tx1 * fw // w), min(fh, ty1 * fh // h)
-        crop = zlib.decompress(base64.b64decode(packed))
-        box = bytearray((bx1 - bx0) * (by1 - by0) * 4)
-        for y in range(ch):
-            row = (y0 + y - by0) * (bx1 - bx0) + (x0 - bx0)
-            if 0 <= y0 + y - by0 < by1 - by0:
-                box[row * 4:(row + cw) * 4] = crop[y * cw * 4:(y + 1) * cw * 4]
-        _MASCOT_CACHE[key] = (tx0, ty0, tx1 - tx0, ty1 - ty0,
-                              _shrink(bytes(box), bx1 - bx0, by1 - by0, tx1 - tx0, ty1 - ty0, 4))
-    return _MASCOT_CACHE[key]
-
-
-def mascot_picture(pose, face, w, h):
-    """Pose + face at w x h: RGB bytes. Shrinking happens once per pose / face; this is quick."""
-    key = ("pic", pose, face, w, h)
-    if key in _MASCOT_CACHE:
-        return _MASCOT_CACHE[key]
-    out = bytearray(_scaled_pose(pose, w, h))
-    x0, y0, cw, ch, rgba = _scaled_face(face, w, h)
-    for y in range(ch):
-        for x in range(cw):
-            o = (y * cw + x) * 4
-            a = rgba[o + 3]
-            if a and 0 <= x0 + x < w and 0 <= y0 + y < h:
-                b = ((y0 + y) * w + x0 + x) * 3
-                for c in range(3):
-                    out[b + c] = (rgba[o + c] * a + out[b + c] * (255 - a)) // 255
-    pics = [k for k in _MASCOT_CACHE if k[0] == "pic"]
-    if len(pics) > 40:
-        for k in pics:
-            del _MASCOT_CACHE[k]
-    _MASCOT_CACHE[key] = bytes(out)
+        fw, fh = _mascot_data().SIZE
+        _MASCOT_CACHE[key] = _shrink(_full_pose(pose), fw, fh, w, h)
     return _MASCOT_CACHE[key]
 
 
 def mascot_warm_up(w, h):
-    """Shrink every pose and face in the background, so she never stutters."""
+    """Prepare every pose for this screen in the background, so she never stutters."""
     def work():
         try:
-            data = _mascot_data()
-            for face in data.FACES:
-                _scaled_face(face, w, h)
-            for pose in data.POSES:
-                _scaled_pose(pose, w, h)
+            for pose in _mascot_data().POSES:
+                mascot_picture(pose, w, h)
         except Exception:
             pass
     threading.Thread(target=work, daemon=True).start()
@@ -1012,23 +962,23 @@ def mascot_warm_up(w, h):
 
 MASCOT_PHRASES = ["мяу ♪", "хорошая музыка!", "давай волну?", "я тут посижу", "ещё песенку?",
                   "люблю этот плеер", "снег бы…", "не забывай отдыхать", "♪ ♫ ♪", "ты молодец"]
-MASCOT_POSES = ["stand", "peace", "together", "behind", "stand", "phones"]
+MASCOT_IDLE = ["stand", "stand", "behind", "behind", "thinking", "heart", "shy", "blush", "peace", "grumpy"]
+MASCOT_HAPPY = ["shy", "heart", "excited", "cheer", "blush", "peace"]
+MASCOT_SAYS = {"thinking": "хм…", "grumpy": "хмпф!", "heart": "♥", "excited": "ура!", "cheer": "♪"}
 
 
 class Mascot:
-    """Lives on the main screen, as big as fits: blinks, follows your taps with her eyes,
-    changes poses by herself (waves, peace sign, headphones, stretches, hands together…),
-    sways to music, sneezes, falls asleep when nothing happens, says little things."""
+    """Lives on the main screen, as big as fits. She changes poses by herself (thinks, hides her
+    hands, shows a heart, peace sign…), waves when you come back, listens to music in headphones,
+    stretches before falling asleep, reacts when you tap her, says little things."""
 
     def __init__(self):
         now = time.monotonic()
         self.music = False
         self.last_poke = now
-        self.look, self.look_until = 0, 0.0
-        self.mood, self.mood_until = "", 0.0       # happy / sneeze-pre / sneeze
-        self.next_blink = now + 3
+        self.pose, self.pose_until, self.next_pose = "wave", now + 2.4, now + 18
+        self.idle_pose = "stand"
         self.next_event = now + random.uniform(25, 50)
-        self.pose, self.pose_until, self.next_pose = "wave", now + 2.2, now + 20
         self.bubble, self.bubble_until = "", 0.0
         self.drawn = {}
         self.last_frame = None
@@ -1049,7 +999,6 @@ class Mascot:
         """Any key or tap: wake up (and wave)."""
         now = time.monotonic()
         if now - self.last_poke > 45:
-            self.mood, self.mood_until = "happy", now + 1.5
             self.set_pose("wave", 2.4)
             self.say("ой, привет!", 2)
         self.last_poke = now
@@ -1057,79 +1006,49 @@ class Mascot:
     def saw_tap(self, x, y):
         self.poke()
         if self.contains(x, y):
-            self.mood, self.mood_until = "happy", time.monotonic() + 1.8
-            self.set_pose(random.choice(["peace", "wave"]), 2.4)
-            self.say(random.choice(["мяу!", "хи-хи", "щекотно!", "♥"]), 2)
+            pose = random.choice(MASCOT_HAPPY)
+            self.set_pose(pose, 2.6)
+            self.say(random.choice(["мяу!", "хи-хи", "щекотно!", "♥", "ня!"]), 2)
             return True
-        middle = self.x0 + self.w // 2
-        self.look = -1 if x < middle - 3 else 1 if x > middle + 3 else 0
-        self.look_until = time.monotonic() + 3
         return False
 
     def cheer(self, text="♥"):
-        self.mood, self.mood_until = "happy", time.monotonic() + 1.5
-        self.set_pose("peace", 2)
+        self.set_pose(random.choice(["heart", "excited", "cheer"]), 2.2)
         self.say(text, 2)
 
     def contains(self, x, y):
         return self.x0 <= x < self.x0 + self.w and self.y0 <= y < self.y0 + self.rows_used
 
-    def state(self, now):
-        """(pose, face) right now; also runs her moods, poses and sayings."""
+    def current_pose(self, now):
+        """Which picture to show now (also runs her sayings and her own pose changes)."""
         idle = now - self.last_poke
-        asleep = idle > 60
-        if self.mood and now > self.mood_until:
-            if self.mood == "sneeze-pre":
-                self.mood, self.mood_until = "sneeze", now + 1.0
-                self.say("апчхи!", 1.5)
-            else:
-                self.mood = ""
-        if now > self.next_event and not asleep:
+        if now > self.next_event and idle < 60:
             self.next_event = now + random.uniform(35, 80)
-            if random.random() < 0.35:
-                self.mood, self.mood_until = "sneeze-pre", now + 0.6
+            if random.random() < 0.3:
+                self.set_pose("shy", 1.6)
+                self.say("апчхи!", 1.6)
             else:
                 self.say(random.choice(MASCOT_PHRASES + (["❄ снежок!"] if SNOW.on else [])), 3)
-        # poses: her own little life
-        if now > self.pose_until and now > self.next_pose:
+        if now > self.next_pose and now > self.pose_until:
             self.next_pose = now + random.uniform(15, 35)
-            if self.music and random.random() < 0.5:
-                self.set_pose("phones", random.uniform(8, 16))
+            if self.music and random.random() < 0.6:
+                self.idle_pose = "phones"
             else:
-                self.set_pose(random.choice(MASCOT_POSES), random.uniform(10, 25))
-        if 52 < idle <= 60:
-            pose = "stretch"                              # a big stretch before falling asleep
-        elif asleep:
-            pose = "together"
-        elif now < self.pose_until or self.pose in MASCOT_POSES:
-            pose = self.pose
-        else:
-            pose = "stand"
-        if pose == "wave":
-            pose = "wave_a" if int(now * 3) % 2 else "wave_b"
-        # face
-        if asleep:
+                self.idle_pose = random.choice(MASCOT_IDLE)
+                if self.idle_pose in MASCOT_SAYS and random.random() < 0.5:
+                    self.say(MASCOT_SAYS[self.idle_pose], 2)
+        if idle > 60:                                    # asleep: eyes closed, in her headphones
             if int(now) % 3 == 0 and not self.bubble:
                 self.say("z z z", 1.5)
-            face = "sleep"
-        elif pose == "stretch":
-            face = "yawn"
-        elif self.mood == "happy":
-            face = "happy"
-        elif self.mood == "sneeze":
-            face = "sneeze"
-        elif self.mood == "sneeze-pre":
-            face = "sneeze_pre"
-        elif now > self.next_blink:
-            if now > self.next_blink + 0.15:
-                self.next_blink = now + random.uniform(2.5, 6)
-            face = "blink"
-        elif pose == "phones" and self.music:
-            face = "blink" if int(now * 0.7) % 3 == 0 else "idle"   # enjoying the music
-        else:
-            look = self.look if now < self.look_until else 0
-            face = {-1: "look_left", 1: "look_right"}.get(look, "idle")
-        return pose, face
+            return "phones"
+        if idle > 52:
+            return "stretch"                             # a big stretch before falling asleep
+        pose = self.pose if now < self.pose_until else self.idle_pose
+        if pose == "phones" and not self.music and idle < 52:
+            pose = "stand" if self.idle_pose == "phones" else pose
+        if pose == "wave":
+            pose = "wave_a" if int(now * 3) % 2 else "wave_b"
+        return pose
 
     def tick(self, top_limit=1, text_width=48):
         """Draw her as big as fits right of the menu (only rows that changed or got wiped)."""
@@ -1149,7 +1068,7 @@ class Mascot:
             w = avail_w
             h = w * fh // fw
         h -= h % 2
-        if w < 18 or h < 30:
+        if w < 18 or h < 34:
             return                                       # not enough room: she hides
         if (w, h) != getattr(self, "warm", None):
             self.warm = (w, h)
@@ -1157,10 +1076,14 @@ class Mascot:
         self.w, self.rows_used = w, (h + 2) // 2
         self.x0 = cols - w - max(0, (avail_w - w) // 2 - 2)
         self.y0 = rows - 2 - self.rows_used
-        pose, face = self.state(now)
+        if not getattr(self, "greeted", False):       # she waves when she appears
+            self.greeted = True
+            self.set_pose("wave", 2.6)
+            self.say("привет!", 2)
+        pose = self.current_pose(now)
         sway = 1 if self.music and now - self.last_poke < 60 and int(now * 2.2) % 2 else 0
         blank = b"\0\0\0" * w
-        rgb = blank * (1 + sway) + mascot_picture(pose, face, w, h) + blank * (1 - sway)
+        rgb = blank * (1 + sway) + mascot_picture(pose, w, h) + blank * (1 - sway)
         lines = rgb_rows(rgb, w, h + 2, "color")
         frame_changed = lines != self.last_frame
         self.last_frame = lines
