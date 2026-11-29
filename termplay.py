@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import unicodedata
 import urllib.request
 from contextlib import contextmanager
 
@@ -228,6 +229,20 @@ def fmt_time(seconds):
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
+def disp_width(text):
+    """How many terminal cells a string takes (emoji and CJK take two)."""
+    return sum(0 if unicodedata.combining(c) or c == "\ufe0f" else
+               2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def pad(text, width):
+    """Cut or pad `text` so it fills exactly `width` cells."""
+    text = fit(text, width)
+    while disp_width(text) > width:
+        text = text[:-2] + "…"
+    return text + " " * max(0, width - disp_width(text))
+
+
 def fit(text, width):
     text = str(text).replace("\n", " ")
     return text if len(text) <= width else text[:max(0, width - 1)] + "…"
@@ -238,44 +253,53 @@ def put(row, text, style=""):
     sys.stdout.write(f"{CSI}{row};1H{CSI}0m{CSI}2K{style}{text}{CSI}0m")
 
 
-def progress_line(t, duration, width, paused=False):
-    icon = "⏸" if paused else "▶"
+def progress_line(t, duration, width, paused=False, accent=81):
+    """Coloured progress bar exactly `width` cells wide."""
+    icon = f"{CSI}38;5;220m⏸" if paused else f"{CSI}38;5;78m▶"
     left, right = fmt_time(t), fmt_time(duration)
     bar_len = max(5, width - len(left) - len(right) - 5)
     done = int(bar_len * min(1.0, t / duration)) if duration else 0
-    return f"{icon} {left} {'━' * done}●{'─' * (bar_len - done)} {right}"
+    return (f"{icon}{CSI}0m {left} {CSI}38;5;{accent}m{'━' * done}{CSI}1;38;5;255m●{CSI}0m"
+            f"{CSI}38;5;238m{'─' * (bar_len - done)}{CSI}0m {CSI}2m{right}{CSI}0m")
 
 
 class Buttons:
     """A row of big on-screen buttons (3 lines tall) that react to taps."""
 
     def __init__(self, items):
-        self.items = items          # [(label, key), ...]
+        self.items = [(it[0], it[1], it[2] if len(it) > 2 else 237) for it in items]  # (label, key, bg)
         self.spans = []
         self.top = -10
 
     def draw(self, top, cols):
         self.top = top
         n = len(self.items)
-        base = sum(len(label) for label, _ in self.items) + n - 1
+        base = sum(len(label) for label, _, _ in self.items) + n - 1
         pad = max(1, min(4, (cols - base) // (2 * n)))
-        widths = [len(label) + 2 * pad for label, _ in self.items]
+        widths = [len(label) + 2 * pad for label, _, _ in self.items]
         x = max(1, (cols - sum(widths) - (n - 1)) // 2 + 1)
         self.spans = []
-        for (label, key), w in zip(self.items, widths):
-            self.spans.append((x, x + w - 1, key, label))
+        for (label, key, bg), w in zip(self.items, widths):
+            self.spans.append((x, x + w - 1, key, label, bg))
             x += w + 1
         out = []
         for r in range(3):
             out.append(f"{CSI}{top + r};1H{CSI}0m{CSI}2K")
-            for x0, x1, key, label in self.spans:
-                text = label.center(x1 - x0 + 1) if r == 1 else " " * (x1 - x0 + 1)
-                out.append(f"{CSI}{top + r};{x0}H{CSI}48;5;238;38;5;255;1m{text}{CSI}0m")
+            for x0, x1, key, label, bg in self.spans:
+                w = x1 - x0 + 1
+                # a little 3D look: lighter top edge, darker bottom edge
+                if r == 0:
+                    text = f"{CSI}38;5;{bg};49m" + "▄" * w
+                elif r == 1:
+                    text = f"{CSI}48;5;{bg};38;5;255;1m" + label.center(w)
+                else:
+                    text = f"{CSI}38;5;{bg};49m" + "▀" * w
+                out.append(f"{CSI}{top + r};{x0}H{text}{CSI}0m")
         sys.stdout.write("".join(out))
 
     def hit(self, x, y):
         if self.top <= y <= self.top + 2:
-            for x0, x1, key, _ in self.spans:
+            for x0, x1, key, _, _ in self.spans:
                 if x0 - 1 <= x <= x1 + 1:
                     return key
         return None
@@ -464,8 +488,8 @@ def probe(path):
 
 # ====================================================================== video
 
-FILE_BUTTONS = [("|<", "p"), ("<<", "left"), (">||", " "), (">>", "right"), (">|", "n"),
-                ("-", "-"), ("+", "+"), ("X", "q")]
+FILE_BUTTONS = [("|<", "p"), ("<<", "left"), (">||", " ", 29), (">>", "right"), (">|", "n"),
+                ("-", "-", 24), ("+", "+", 24), ("X", "q", 88)]
 
 
 class VideoPlayer:
@@ -541,7 +565,7 @@ class VideoPlayer:
     def status(self, t):
         cols = self.cols
         put(self.rows - 4, fit(self.header + self.info["title"], cols), CSI + "1m")
-        put(self.rows - 3, fit(progress_line(t, self.duration, cols, self.paused), cols))
+        put(self.rows - 3, progress_line(t, self.duration, cols - 1, self.paused))
         sys.stdout.flush()
 
     def run(self):
@@ -648,8 +672,8 @@ def draw_bars(levels, top, height, cols, mode):
     sys.stdout.write("".join(out))
 
 
-RADIO_BUTTONS = [("|<", "p"), (">||", " "), (">|", "n"), ("-", "-"), ("+", "+"),
-                 ("★", "f"), ("X", "q")]
+RADIO_BUTTONS = [("|<", "p"), (">||", " ", 29), (">|", "n"), ("-", "-", 24), ("+", "+", 24),
+                 ("★", "f", 130), ("X", "q", 88)]
 
 
 class MusicPlayer:
@@ -735,7 +759,7 @@ class MusicPlayer:
                                f"  громкость {self.audio.volume}%")
         else:
             t = self.position + self.frames / self.FPS
-            put(self.rows - 3, fit(progress_line(t, self.duration, cols, self.paused), cols))
+            put(self.rows - 3, progress_line(t, self.duration, cols - 1, self.paused))
         sys.stdout.flush()
 
     def feed(self, chunk):
@@ -1119,8 +1143,8 @@ class Spotify:
         return 401, None
 
 
-SPOTIFY_BUTTONS = [("|<", "p"), (">||", " "), (">|", "n"), ("-", "-"), ("+", "+"),
-                   ("MIX", "s"), ("X", "q")]
+SPOTIFY_BUTTONS = [("|<", "p"), (">||", " ", 29), (">|", "n"), ("-", "-", 24), ("+", "+", 24),
+                   ("MIX", "s", 97), ("X", "q", 88)]
 
 
 class SpotifyRemote:
@@ -1181,10 +1205,19 @@ class SpotifyRemote:
         reason = ""
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             reason = body["error"].get("reason") or body["error"].get("message", "")
+        text = reason.lower()
         if code == 404 or reason == "NO_ACTIVE_DEVICE":
             self.message = "Нет активного устройства: открой Spotify и включи песню."
+        elif "registered" in text or "not approved" in text:
+            self.message = ("Аккаунт не добавлен в приложение: dashboard → termplay → "
+                            "User Management → добавь свой email.")
+        elif "owner" in text and "premium" in text:
+            self.message = ("Spotify пока не видит Premium у создателя приложения. "
+                            "Это может обновляться несколько часов.")
+        elif reason == "PREMIUM_REQUIRED":
+            self.message = "Spotify говорит: для этого нужен Premium на аккаунте, где играет музыка."
         elif code == 403:
-            self.message = "Spotify запретил действие (нужен Premium или действие недоступно)."
+            self.message = f"Spotify запретил действие: {reason or 'без объяснения'}"
         elif code == 429:
             self.message = "Слишком много запросов, подожди немного…"
         else:
@@ -1244,8 +1277,7 @@ class SpotifyRemote:
             put(top, fit(item.get("name", ""), cols), CSI + "1m")
             put(top + 1, fit(artists, cols))
             put(top + 2, fit(album, cols), CSI + "2m")
-            put(top + 4, fit(progress_line(min(progress, duration), duration, cols, not playing), cols),
-                CSI + "32m")
+            put(top + 4, progress_line(min(progress, duration), duration, cols - 1, not playing, 78))
             dev = st.get("device") or {}
             extras = [f"📱 {dev.get('name', '?')}"]
             if dev.get("volume_percent") is not None:
@@ -1333,13 +1365,46 @@ def run_spotify(opts):
 
 # ====================================================================== menus (the interface)
 
-MENU_BUTTONS = [("< Назад", "esc"), ("▲", "up"), ("▼", "down"), ("OK", "enter")]
-HILITE = CSI + "48;5;25;38;5;255;1m"
+MENU_BUTTONS = [("< Назад", "esc", 238), ("▲", "up"), ("▼", "down"), ("OK", "enter", 25)]
+
+# tiny pixel font for the logo (3x5, M is 5 wide)
+_FONT = {
+    "T": ["###", ".#.", ".#.", ".#.", ".#."], "E": ["###", "#..", "##.", "#..", "###"],
+    "R": ["##.", "#.#", "##.", "#.#", "#.#"], "M": ["#...#", "##.##", "#.#.#", "#...#", "#...#"],
+    "P": ["##.", "#.#", "##.", "#..", "#.."], "L": ["#..", "#..", "#..", "#..", "###"],
+    "A": [".#.", "#.#", "###", "#.#", "#.#"], "Y": ["#.#", "#.#", ".#.", ".#.", ".#."],
+}
+_GRADIENT = [201, 200, 199, 163, 135, 99, 63, 69, 75, 81, 87, 51]
 
 
-def menu(title, items, selected=0, subtitle=""):
-    """Scrollable list. items = [(label, hint)]. Returns the chosen index, or None for back.
-    Works with arrows + Enter, mouse wheel, or a tap on an item."""
+def draw_logo(word, top, cols):
+    """Big gradient title made of half blocks. Returns rows used (0 if too narrow)."""
+    columns = []
+    for i, ch in enumerate(word):
+        glyph = _FONT[ch]
+        for x in range(len(glyph[0])):
+            columns.append([row[x] == "#" for row in glyph] + [False])
+        if i < len(word) - 1:
+            columns.append([False] * 6)
+    width = len(columns)
+    if cols < width + 2:
+        put(top, word, CSI + "1;38;5;81m")
+        return 1
+    left = (cols - width) // 2 + 1
+    for r in range(3):
+        line = [f"{CSI}{top + r};1H{CSI}2K{CSI}{top + r};{left}H"]
+        for x, col in enumerate(columns):
+            a, b = col[r * 2], col[r * 2 + 1]
+            ch = "█" if a and b else "▀" if a else "▄" if b else " "
+            colour = _GRADIENT[x * len(_GRADIENT) // width]
+            line.append(f"{CSI}38;5;{colour}m{ch}")
+        sys.stdout.write("".join(line) + CSI + "0m")
+    return 3
+
+
+def menu(title, items, selected=0, subtitle="", logo=False):
+    """Scrollable list. items = [(label, hint)] or [(label, hint, colour)].
+    Returns the chosen index, or None for back. Arrows + Enter, wheel, or a tap."""
     if not items:
         return None
     selected = max(0, min(selected, len(items) - 1))
@@ -1354,7 +1419,8 @@ def menu(title, items, selected=0, subtitle=""):
             dirty = True
         cols, rows = size
         item_h = 2 if rows >= 24 else 1          # two lines per item: easier to tap
-        list_top = 4 if subtitle else 3
+        show_logo = logo and rows >= 26
+        list_top = (8 if show_logo else 4) if subtitle or show_logo else 3
         visible = max(1, (rows - list_top - 4) // item_h)
         if selected < offset:
             offset = selected
@@ -1363,29 +1429,38 @@ def menu(title, items, selected=0, subtitle=""):
         if dirty:
             dirty = False
             sys.stdout.write(CSI + "2J")
-            put(1, fit(title, cols), CSI + "1;38;5;81m")
-            if subtitle:
-                put(2, fit(subtitle, cols), CSI + "2m")
+            if show_logo:
+                draw_logo("TERMPLAY", 2, cols)
+                put(6, fit(subtitle, cols).center(cols - 1), CSI + "38;5;245m")
+            else:
+                # title bar across the whole width
+                put(1, fit(" " + title, cols - 1).ljust(cols - 1), CSI + "48;5;236;1;38;5;81m")
+                if subtitle:
+                    put(2, fit(" " + subtitle, cols), CSI + "38;5;245m")
             hit_rows = {}
             for n in range(visible):
                 idx = offset + n
                 row = list_top + n * item_h
                 if idx >= len(items):
                     break
-                label, hint = items[idx]
-                style = HILITE if idx == selected else ""
-                if item_h == 2:
-                    put(row, fit(" " + label, cols - 1).ljust(cols - 1), style)
-                    put(row + 1, fit("   " + (hint or ""), cols - 1), CSI + "2m")
+                label, hint = items[idx][0], items[idx][1]
+                colour = items[idx][2] if len(items[idx]) > 2 else 81
+                width = cols - 2
+                if idx == selected:
+                    bar = f"{CSI}38;5;{colour}m▌{CSI}48;5;236m"
+                    put(row, bar + f"{CSI}1;38;5;255m" + pad(" " + label, width), "")
+                    if item_h == 2:
+                        put(row + 1, bar + f"{CSI}38;5;{colour}m" + pad("    " + (hint or ""), width), "")
                 else:
-                    text = " " + label + (f"  {CSI}2m{hint}" if hint and idx != selected else "")
-                    put(row, fit(text, cols - 1).ljust(cols - 1), style)
+                    put(row, " " + fit(" " + label, width), CSI + "38;5;252m")
+                    if item_h == 2:
+                        put(row + 1, " " + fit("    " + (hint or ""), width), CSI + "38;5;242m")
                 for r in range(row, row + item_h):
                     hit_rows[r] = idx
             if offset > 0:
-                sys.stdout.write(f"{CSI}{list_top - 1};{cols - 2}H{CSI}2m▲{CSI}0m")
+                sys.stdout.write(f"{CSI}{list_top - 1};{cols - 2}H{CSI}38;5;245m▲{CSI}0m")
             if offset + visible < len(items):
-                sys.stdout.write(f"{CSI}{rows - 4};{cols - 2}H{CSI}2m▼{CSI}0m")
+                sys.stdout.write(f"{CSI}{rows - 4};{cols - 2}H{CSI}38;5;245m▼{CSI}0m")
             buttons.draw(rows - 2, cols)
             sys.stdout.flush()
 
@@ -1643,14 +1718,14 @@ def main_menu(opts):
     with fullscreen():
         while True:
             mode_name = dict(MODES)[opts.mode]
-            items = [("🎬 Видео и музыка из «Загрузок»", "папка Download"),
-                     ("📂 Все папки телефона", "музыка, видео, камера…"),
-                     ("📻 Радио", "тысячи бесплатных станций"),
-                     ("🟢 Spotify", "пульт для приложения Spotify (нужен Premium)"),
-                     ("🎨 Картинка: " + mode_name, "нажми, чтобы переключить"),
-                     ("❓ Как пользоваться", ""),
-                     ("✖  Выход", "")]
-            choice = menu("▶ termplay", items, sel, "Стрелки + Enter или нажимай пальцем")
+            items = [("🎬 Видео и музыка", "из папки «Загрузки»", 203),
+                     ("📂 Все папки телефона", "музыка, видео, камера…", 214),
+                     ("📻 Радио", "тысячи станций, жанры, избранное", 141),
+                     ("🟢 Spotify", "пульт для приложения Spotify", 77),
+                     ("🎨 Картинка: " + mode_name, "нажми, чтобы переключить", 81),
+                     ("❓ Как пользоваться", "кнопки и подсказки", 250),
+                     ("✖  Выход", "до встречи!", 244)]
+            choice = menu("▶ termplay", items, sel, "видео · музыка · радио · spotify", logo=True)
             if choice is None or choice == 6:
                 return
             sel = choice
