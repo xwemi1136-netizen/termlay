@@ -1317,7 +1317,8 @@ class MusicPlayer:
         else:
             controls = [(lambda: "⟲¹" if ctx.get("repeat") == "one" else "⟲", "r"),
                         ("|◀", "p"), play, ("▶|", "n"), ("⤮", "s")]
-        self.view = NowPlayingView(opts, "радио" if live else "сейчас играет", controls)
+        label = "◎ моя волна" if ctx.get("wave") else "радио" if live else "сейчас играет"
+        self.view = NowPlayingView(opts, label, controls)
 
     def start(self, t=0.0):
         self.stop()
@@ -1358,7 +1359,10 @@ class MusicPlayer:
             if not pixels:
                 self.view.plan(False)
         self.view.set_art(pixels or None)
-        self.view.draw_static(self.ctx.get("index", ""))
+        if self.ctx.get("wave"):
+            self.view.draw_static(buttons=[("♥", "like"), ("✕", "dislike")])
+        else:
+            self.view.draw_static(self.ctx.get("index", ""))
         self.spectrum = Spectrum(28, self.RATE)
         if not self.live and self.duration and self.wave is None:
             threading.Thread(target=self._load_wave, daemon=True).start()
@@ -1413,7 +1417,14 @@ class MusicPlayer:
             return None
         if key in ("q", "n", "p"):
             return {"q": "quit", "n": "next", "p": "prev"}[key]
-        if key == "f" and self.station:
+        if key in ("like", "dislike") and self.ctx.get("wave") and self.subtitle:
+            if key == "like":
+                self.ctx["wave"].like(self.subtitle)
+                self.say(f"♥ волна запомнила: {self.subtitle}")
+            else:
+                self.ctx["wave"].ban(self.subtitle)
+                return "next"
+        elif key == "f" and self.station:
             self.say("★ в избранном" if toggle_favorite(self.station) else "убрано из избранного")
         elif key == "r" and not self.live:
             order = ["off", "all", "one"]
@@ -1512,21 +1523,30 @@ def collect_files(path, shuffle):
     return files
 
 
-def play_list(items, opts, make_player, start=0, name=None):
+def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None):
     """Play items; n/p move around, q quits. Handles repeat (off/all/one) and shuffle,
-    which the player screen can switch through the shared `ctx` dictionary."""
+    which the player screen can switch through the shared `ctx` dictionary.
+    `more()` (optional) returns new items when the list is about to end: an endless stream."""
     audio = AudioOut(not opts.no_audio)
     name = name or (lambda it: os.path.splitext(os.path.basename(str(it)))[0])
     n = len(items)
     order = list(range(n))
     pos = max(0, min(start, n - 1))
-    ctx = {"repeat": "off", "shuffle": False}
+    ctx = dict(ctx or {}, repeat="off", shuffle=False)
     shuffled = False
     errors = 0
     direction = 1
     with fullscreen():
         try:
             while 0 <= pos < n:
+                if more and pos >= n - 3:              # endless: fetch the next songs in time
+                    try:
+                        new = [it for it in more() if it]
+                    except Exception:
+                        new = []
+                    items = list(items) + new
+                    order += list(range(n, len(items)))
+                    n = len(items)
                 if ctx["shuffle"] != shuffled:          # the shuffle button was pressed
                     current = order[pos]
                     if ctx["shuffle"]:
@@ -2867,7 +2887,11 @@ def wave_menu(opts, settings):
     while True:
         cfg = settings.setdefault("wave", {"character": "love", "mood": "any", "activity": "any"})
         character = next(c for c in WAVE_CHARACTER if c[0] == cfg["character"])
+        source = cfg.get("source") or ("spotify" if spotify_ready(get_spotify()) else "audius")
+        cfg["source"] = source
         items = [("▶  запустить волну", "бесконечный поток музыки под тебя"),
+                 ("где играть: " + ("spotify" if source == "spotify" else "termplay сам (audius)"),
+                  "spotify — твоя музыка, нужен spotify · audius — полные песни без spotify"),
                  ("характер: " + character[1], character[2]),
                  ("настроение: " + dict(WAVE_MOOD)[cfg["mood"]], " · ".join(n for _, n in WAVE_MOOD)),
                  ("занятие: " + dict(WAVE_ACTIVITY)[cfg["activity"]], " · ".join(n for _, n in WAVE_ACTIVITY)),
@@ -2877,15 +2901,17 @@ def wave_menu(opts, settings):
             return
         sel = choice
         if choice == 1:
+            cfg["source"] = "audius" if source == "spotify" else "spotify"
+        elif choice == 2:
             keys = [c[0] for c in WAVE_CHARACTER]
             cfg["character"] = keys[(keys.index(cfg["character"]) + 1) % len(keys)]
-        elif choice == 2:
+        elif choice == 3:
             keys = [k for k, _ in WAVE_MOOD]
             cfg["mood"] = keys[(keys.index(cfg["mood"]) + 1) % len(keys)]
-        elif choice == 3:
+        elif choice == 4:
             keys = [k for k, _ in WAVE_ACTIVITY]
             cfg["activity"] = keys[(keys.index(cfg["activity"]) + 1) % len(keys)]
-        elif choice == 4:
+        elif choice == 5:
             save_json("wave_profile.json", {"liked": [], "banned": [], "played": []})
             show_message("волна всё забыла ✓\nначнём с чистого листа.")
         save_json("settings.json", settings)
@@ -2894,6 +2920,9 @@ def wave_menu(opts, settings):
 
 
 def start_wave(opts, settings):
+    if settings.get("wave", {}).get("source") == "audius":
+        start_audius_wave(opts, settings)
+        return
     sp = get_spotify()
     if sp.cfg.get("refresh_token") and not spotify_ready(sp):
         with cooked():
@@ -2925,6 +2954,173 @@ def start_wave(opts, settings):
             play_list(picks, opts, make, name=lambda t: t.get("title", ""))
     except Exception as e:
         show_message(f"волна не запустилась:\n{e}")
+
+
+# ---------- Audius: an open music service whose songs may be played in full, free (no Spotify needed)
+
+AUDIUS_APP = "termplay"
+_AUDIUS_HOST = []
+
+
+def audius_host():
+    """Audius' API address (asked once: the service lists its servers itself)."""
+    if not _AUDIUS_HOST:
+        host = "https://api.audius.co"
+        try:
+            req = urllib.request.Request("https://api.audius.co", headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                listed = (json.load(r) or {}).get("data") or []
+            if listed:
+                host = random.choice(listed).rstrip("/")
+        except Exception:
+            pass
+        _AUDIUS_HOST.append(host)
+    return _AUDIUS_HOST[0]
+
+
+def audius(path, params=None):
+    """GET from Audius. Raises if there is no internet."""
+    query = dict(params or {}, app_name=AUDIUS_APP)
+    url = f"{audius_host()}/v1{path}?{urllib.parse.urlencode(query)}"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return (json.load(r) or {}).get("data") or []
+    except urllib.error.HTTPError:
+        if _AUDIUS_HOST and _AUDIUS_HOST[0] != "https://api.audius.co":
+            _AUDIUS_HOST[0] = "https://api.audius.co"        # that server is down: use the main one
+            return audius(path, params)
+        raise
+
+
+def audius_stream(track):
+    return f"{audius_host()}/v1/tracks/{track['id']}/stream?app_name={AUDIUS_APP}"
+
+
+def audius_art(track):
+    art = track.get("artwork") or {}
+    return art.get("480x480") or art.get("1000x1000") or art.get("150x150")
+
+
+def audius_artist(track):
+    return (track.get("user") or {}).get("name", "")
+
+
+def make_audius_player(opts):
+    def make(track, audio, ctx):
+        return MusicPlayer(audius_stream(track), opts, audio, ctx, track.get("title", ""),
+                           audius_artist(track), duration=float(track.get("duration") or 0),
+                           art=audius_art(track))
+    return make
+
+
+AUDIUS_GENRES = ["Electronic", "Hip-Hop/Rap", "Lo-Fi", "Pop", "Rock", "Alternative", "Ambient",
+                 "Techno", "House", "Trap", "R&B/Soul", "Jazz", "Punk", "Metal", "Experimental",
+                 "Dubstep", "Drum & Bass", "Acoustic", "Classical", "Soundtrack"]
+AUDIUS_MOODS = {
+    "energy": {"Energizing", "Excited", "Upbeat", "Fiery", "Empowering", "Rowdy", "Aggressive", "Defiant"},
+    "happy": {"Upbeat", "Excited", "Easygoing", "Romantic", "Empowering"},
+    "calm": {"Peaceful", "Easygoing", "Tender", "Cool", "Sophisticated", "Sensual"},
+    "sad": {"Melancholy", "Yearning", "Sentimental", "Brooding", "Serious"},
+}
+AUDIUS_ACTIVITY = {
+    "work": ["Lo-Fi", "Ambient", "Electronic", "Jazz", "Classical"],
+    "sport": ["Hip-Hop/Rap", "Electronic", "Trap", "Dubstep", "Rock", "Drum & Bass"],
+    "sleep": ["Ambient", "Lo-Fi", "Classical", "Acoustic"],
+}
+
+
+class AudiusWave(Wave):
+    """«моя волна» without Spotify: endless full songs from Audius, played by termplay itself."""
+
+    def __init__(self, settings):
+        super().__init__(None, settings)
+        self._liked_genres = []
+
+    def candidates(self):
+        cfg = self.cfg
+        genres = AUDIUS_ACTIVITY.get(cfg["activity"]) or [None]
+        pile = []
+        if cfg["character"] == "new":
+            pile += audius("/tracks/trending/underground", {"limit": 100})
+        if cfg["character"] == "love" and self.profile["liked"]:
+            for name in random.sample(self.profile["liked"], min(3, len(self.profile["liked"]))):
+                try:
+                    users = audius("/users/search", {"query": name})
+                    if users:
+                        pile += audius(f"/users/{users[0]['id']}/tracks", {"limit": 20, "sort": "plays"})
+                except Exception:
+                    pass
+        for genre in random.sample(genres, min(2, len(genres))):
+            params = {"time": random.choice(["week", "month", "year"]), "limit": 100}
+            if genre:
+                params["genre"] = genre
+            try:
+                pile += audius("/tracks/trending", params)
+            except Exception:
+                pass
+        moods = AUDIUS_MOODS.get(cfg["mood"])
+        if moods:
+            fitting = [t for t in pile if t.get("mood") in moods]
+            pile = fitting if len(fitting) >= 8 else fitting + random.sample(pile, min(len(pile), 12))
+        random.shuffle(pile)
+        # make them look like the other catalogue's songs, so next_batch() can be shared
+        return [dict(t, artist={"name": audius_artist(t)}) for t in pile if t.get("id") and t.get("is_streamable", True)]
+
+
+def audius_menu(opts):
+    """Full songs without Spotify: what is popular now (by genre) and search."""
+    sel = 0
+    while True:
+        items = [("⌕  поиск", "песня или исполнитель"), ("★  популярное сейчас", "все жанры")]
+        items += [("#  " + g.lower(), "популярное в жанре") for g in AUDIUS_GENRES]
+        choice = menu("♪ audius", items, sel, "полные песни, играет сам termplay — spotify не нужен")
+        if choice is None:
+            return
+        sel = choice
+        show_message("загружаю…", wait=False)
+        try:
+            if choice == 0:
+                query = text_input("⌕ поиск в audius", "песня или исполнитель:")
+                if not query:
+                    continue
+                show_message("ищу…", wait=False)
+                tracks, title = audius("/tracks/search", {"query": query}), f"⌕ {query}"
+            elif choice == 1:
+                tracks, title = audius("/tracks/trending", {"time": "week", "limit": 50}), "★ популярное сейчас"
+            else:
+                genre = AUDIUS_GENRES[choice - 2]
+                tracks, title = audius("/tracks/trending", {"genre": genre, "time": "month", "limit": 50}), genre.lower()
+        except Exception as e:
+            show_message(f"audius не ответил (нет интернета?)\n{e}")
+            continue
+        tracks = [t for t in tracks if t.get("id") and t.get("is_streamable", True)]
+        if not tracks:
+            show_message("ничего не нашлось")
+            continue
+        pick = 0
+        while True:
+            pick = menu(title, [(t.get("title", ""), f"{audius_artist(t)} · {fmt_time(t.get('duration') or 0)}",
+                                 audius_art(t)) for t in tracks], pick, f"песен: {len(tracks)}")
+            if pick is None:
+                break
+            play_list(tracks, opts, make_audius_player(opts), start=pick, name=lambda t: t.get("title", ""))
+
+
+def start_audius_wave(opts, settings):
+    """The endless wave with full songs from Audius, played by termplay itself (no Spotify)."""
+    wave = AudiusWave(settings)
+    show_message("◎ настраиваю волну под тебя…", wait=False)
+    try:
+        first = [o["deezer"] for o in wave.next_batch(10)]
+    except Exception as e:
+        show_message(f"audius не ответил (нет интернета?)\n{e}")
+        return
+    if not first:
+        show_message("волна не нашла песен. попробуй другое настроение.")
+        return
+    play_list(first, opts, make_audius_player(opts), name=lambda t: t.get("title", ""),
+              more=lambda: [o["deezer"] for o in wave.next_batch(8)], ctx={"wave": wave})
 
 
 def run_spotify(opts):
@@ -3681,6 +3877,7 @@ def main_menu(opts):
         while True:
             items = [("◎  моя волна", "бесконечная музыка под тебя"),
                      ("●  spotify", "поиск, плейлисты, пульт"),
+                     ("♪  audius", "полные песни без spotify"),
                      ("◉  радио", "тысячи станций, жанры, избранное"),
                      ("♫  мои файлы", "музыка и видео из «загрузок»"),
                      ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
@@ -3688,7 +3885,7 @@ def main_menu(opts):
                      ("✕  выход", "до встречи")]
             IMAGE["mode"] = opts.mode
             choice = menu("termplay", items, sel, "spotify · радио · музыка · видео", logo=True)
-            if choice is None or choice == 6:
+            if choice is None or choice == 7:
                 return
             sel = choice
             try:
@@ -3697,15 +3894,17 @@ def main_menu(opts):
                 elif choice == 1:
                     run_spotify(opts)
                 elif choice == 2:
-                    radio_menu(opts, settings)
+                    audius_menu(opts)
                 elif choice == 3:
-                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                    radio_menu(opts, settings)
                 elif choice == 4:
+                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                elif choice == 5:
                     artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
                     if artist:
                         sp = get_spotify()
                         show_recommendations(opts, artist, sp=sp if sp.cfg.get("refresh_token") else None)
-                elif choice == 5:
+                elif choice == 6:
                     settings_menu(opts, settings)
             except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
                 if e.code not in (None, 0):
