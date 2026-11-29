@@ -1002,13 +1002,20 @@ class Spotify:
         if not self.cfg.get("client_id"):
             print("Первый запуск: нужен Client ID твоего Spotify-приложения.")
             print("Как его получить, написано в README.md (раздел Spotify).\n")
-            try:
-                cid = input("Вставь Client ID и нажми Enter: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                sys.exit("Отменено.")
-            if not cid:
-                sys.exit("Client ID не введён.")
-            self.cfg["client_id"] = cid
+            print("Это 32 буквы и цифры, например: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")
+            print("(пустой Enter — отмена)\n")
+            while True:
+                try:
+                    cid = input("Вставь Client ID и нажми Enter: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    sys.exit("Отменено.")
+                if not cid:
+                    sys.exit("Отменено: Client ID не введён.")
+                if re.fullmatch(r"[0-9a-fA-F]{32}", cid):
+                    break
+                print(f"\n❌ «{cid[:40]}» — это не Client ID. Нужны ровно 32 буквы (a-f) и цифры.")
+                print("   Скопируй его на developer.spotify.com/dashboard → твоё приложение → Settings.\n")
+            self.cfg["client_id"] = cid.lower()
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         state = secrets.token_urlsafe(16)
@@ -1044,14 +1051,20 @@ class Spotify:
         print("Если браузер не открылся, скопируй эту ссылку в браузер:\n")
         print(url + "\n")
         open_url(url)
+        print("⏳ Жду ответа от Spotify из браузера…")
+        print("   Отменить: нажми CTRL, потом C.")
+        print("   Если Spotify пишет INVALID_CLIENT — неверный Client ID, отмени и вставь заново.")
+        print("   Если пишет про redirect_uri — проверь Redirect URI в настройках приложения.")
         try:
             while "code" not in result:
                 server.handle_request()
         except KeyboardInterrupt:
+            self.cfg.pop("client_id", None)
             sys.exit("Отменено.")
         finally:
             server.server_close()
         if not result.get("code"):
+            self.cfg.pop("client_id", None)
             sys.exit(f"Spotify не разрешил вход: {result.get('error')}")
         try:
             self._token_request({"grant_type": "authorization_code", "code": result["code"],
