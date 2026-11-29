@@ -897,136 +897,143 @@ class Snow:
 SNOW = Snow()
 
 
-# ---------- the mascot: an original pixel cat-eared girl who lives in the corner of the menus
-# (silver hair, blue scarf, navy jacket, sneakers). Rows are the left half; the right is a mirror.
+# ---------- the mascot: an original pixel cat-eared girl who lives on the main screen
 
-MASCOT_PALETTE = {
-    ".": None, "k": (30, 30, 44), "h": (218, 222, 232), "H": (168, 174, 194), "p": (238, 170, 186),
-    "s": (253, 230, 216), "S": (236, 202, 190), "b": (96, 188, 242), "B": (52, 128, 206),
-    "n": (42, 48, 108), "N": (28, 32, 74), "j": (226, 232, 244), "w": (255, 255, 255),
-    "g": (38, 38, 48), "o": (238, 240, 246), "c": (68, 128, 226), "e": (86, 156, 238), "E": (30, 60, 140),
-    "m": (200, 92, 104), "r": (246, 160, 170), "z": (160, 200, 255),
-}
-MASCOT_HALF = [
-    "..kk......",
-    ".khpk.....",
-    ".khppkkkkk",
-    ".khhhhhhhh",
-    "khhhhhhhhh",
-    "khhhhhhhhh",
-    "khhhhhhhhh",
-    "khhhHhhhHh",
-    "khhHsHhHss",
-    "khHsssHsss",
-    "khHsssssss",
-    "khhsssssss",
-    "khhsssssss",
-    "khhsssssss",
-    "kHhsssssss",
-    "kHhSssssss",
-    ".kHkSsssss",
-    "..kkkbbbbb",
-    "..kbbBbbbb",
-    ".knnbbBjww",
-    "knnnnBjwww",
-    "knjnnnjwww",
-    "knnnnnjwww",
-    "kskNnnnggg",
-    ".kkggggggg",
-    "...kgggggg",
-    "....kssk..",
-    "....kssk..",
-    "...kcook..",
-    "...kooook.",
-]
-MASCOT_W, MASCOT_H = 20, len(MASCOT_HALF)
-MASCOT_EYES = (4, 13)          # left x of each 3x3 eye, rows 11-13
+_MASCOT_CACHE = {}
 
 
-def _mascot_base():
-    return [list(r + r[::-1]) for r in MASCOT_HALF]
-
-
-def _mascot_face(grid, kind="open", look=0, mouth="smile"):
-    for n, x0 in enumerate(MASCOT_EYES):
-        mirror = n == 1
-        cells = [["s"] * 3 for _ in range(3)]
-        if kind == "open":
-            pupil = 1 + look                       # -1 left, 0 middle, 1 right
-            cells[0] = ["E", "E", "E"]
-            cells[1] = ["e", "e", "e"]
-            cells[2] = ["e", "e", "e"]
-            cells[1][pupil] = cells[2][pupil] = "E"
-            cells[1][(pupil + 1) % 3 if look <= 0 else (pupil - 1) % 3] = "w"
-        elif kind == "blink":
-            cells[2] = ["k", "k", "k"]
-        elif kind == "happy":                       # ^ ^
-            cells[1] = ["s", "k", "s"]
-            cells[2] = ["k", "s", "k"]
-        elif kind == "squint":                      # > <
-            rows = [["k", "s", "s"], ["s", "k", "k"], ["k", "s", "s"]]
-            cells = [r[::-1] for r in rows] if mirror else rows
-        for r in range(3):
-            for c in range(3):
-                grid[11 + r][x0 + c] = cells[r][c]
-    grid[14][3], grid[14][16] = "r", "r"           # blush
-    if mouth == "smile":
-        grid[16][9], grid[16][10] = "m", "m"
-    elif mouth == "open":
-        grid[15][9], grid[15][10], grid[16][9], grid[16][10] = "m", "m", "m", "m"
-    elif mouth == "o":
-        grid[16][9] = "m"
-    return grid
-
-
-
-def _mascot_pictures():
+def _mascot_data():
     """The packed pictures live in termplay_mascot.py (loaded only when she is shown)."""
     import termplay_mascot
-    return termplay_mascot._MASCOT_HD_PACKED
+    return termplay_mascot
 
 
-_MASCOT_HD = {}
+def _shrink(src, sw, sh, w, h, ch):
+    """Area-average an image (ch = 3 for RGB, 4 for RGBA with soft edges) to w x h."""
+    out = bytearray(w * h * ch)
+    xs = [(x * sw // w, max(x * sw // w + 1, (x + 1) * sw // w)) for x in range(w)]
+    for y in range(h):
+        sy0, sy1 = y * sh // h, max(y * sh // h + 1, (y + 1) * sh // h)
+        for x, (sx0, sx1) in enumerate(xs):
+            acc = [0] * ch
+            n = alpha = 0
+            for sy in range(sy0, sy1):
+                row = sy * sw
+                for sx in range(sx0, sx1):
+                    i = (row + sx) * ch
+                    if ch == 4:                     # colours weighted by how visible they are
+                        a = src[i + 3]
+                        alpha += a
+                        acc[0] += src[i] * a
+                        acc[1] += src[i + 1] * a
+                        acc[2] += src[i + 2] * a
+                    else:
+                        acc[0] += src[i]
+                        acc[1] += src[i + 1]
+                        acc[2] += src[i + 2]
+                    n += 1
+            o = (y * w + x) * ch
+            if ch == 4:
+                if alpha:
+                    out[o], out[o + 1], out[o + 2] = acc[0] // alpha, acc[1] // alpha, acc[2] // alpha
+                    out[o + 3] = alpha // n
+            else:
+                out[o], out[o + 1], out[o + 2] = acc[0] // n, acc[1] // n, acc[2] // n
+    return bytes(out)
 
 
-def mascot_hd_frame(size, name):
-    """One detailed frame as RGB bytes (unpacked once)."""
-    key = (size, name)
-    if key not in _MASCOT_HD:
-        _MASCOT_HD[key] = zlib.decompress(base64.b64decode(_mascot_pictures()[size][name]))
-    return _MASCOT_HD[key]
+def _scaled_pose(pose, w, h):
+    key = ("pose", pose, w, h)
+    if key not in _MASCOT_CACHE:
+        data = _mascot_data()
+        fw, fh = data.SIZE
+        _MASCOT_CACHE[key] = _shrink(zlib.decompress(base64.b64decode(data.POSES[pose])), fw, fh, w, h, 3)
+    return _MASCOT_CACHE[key]
 
 
-def mascot_size(cols, rows, text_width=46, top=12):
-    """The biggest detailed size that fits next to the menu text, or None."""
-    try:
-        sizes = list(_mascot_pictures())
-    except ImportError:
-        return None
-    fitting = [(w, h) for w, h in sizes if w <= cols - text_width and (h + 2) // 2 <= rows - top]
-    return max(fitting) if fitting else None
+def _scaled_face(face, w, h):
+    """(x, y, width, height, RGBA) of the face, in the shrunk picture's pixels."""
+    key = ("face", face, w, h)
+    if key not in _MASCOT_CACHE:
+        data = _mascot_data()
+        fw, fh = data.SIZE
+        x0, y0, cw, ch, packed = data.FACES[face]
+        tx0, ty0 = x0 * w // fw, y0 * h // fh
+        tx1, ty1 = -(-(x0 + cw) * w // fw), -(-(y0 + ch) * h // fh)
+        # grow the crop to the matching full-size box, then shrink it
+        bx0, by0, bx1, by1 = tx0 * fw // w, ty0 * fh // h, min(fw, tx1 * fw // w), min(fh, ty1 * fh // h)
+        crop = zlib.decompress(base64.b64decode(packed))
+        box = bytearray((bx1 - bx0) * (by1 - by0) * 4)
+        for y in range(ch):
+            row = (y0 + y - by0) * (bx1 - bx0) + (x0 - bx0)
+            if 0 <= y0 + y - by0 < by1 - by0:
+                box[row * 4:(row + cw) * 4] = crop[y * cw * 4:(y + 1) * cw * 4]
+        _MASCOT_CACHE[key] = (tx0, ty0, tx1 - tx0, ty1 - ty0,
+                              _shrink(bytes(box), bx1 - bx0, by1 - by0, tx1 - tx0, ty1 - ty0, 4))
+    return _MASCOT_CACHE[key]
+
+
+def mascot_picture(pose, face, w, h):
+    """Pose + face at w x h: RGB bytes. Shrinking happens once per pose / face; this is quick."""
+    key = ("pic", pose, face, w, h)
+    if key in _MASCOT_CACHE:
+        return _MASCOT_CACHE[key]
+    out = bytearray(_scaled_pose(pose, w, h))
+    x0, y0, cw, ch, rgba = _scaled_face(face, w, h)
+    for y in range(ch):
+        for x in range(cw):
+            o = (y * cw + x) * 4
+            a = rgba[o + 3]
+            if a and 0 <= x0 + x < w and 0 <= y0 + y < h:
+                b = ((y0 + y) * w + x0 + x) * 3
+                for c in range(3):
+                    out[b + c] = (rgba[o + c] * a + out[b + c] * (255 - a)) // 255
+    pics = [k for k in _MASCOT_CACHE if k[0] == "pic"]
+    if len(pics) > 40:
+        for k in pics:
+            del _MASCOT_CACHE[k]
+    _MASCOT_CACHE[key] = bytes(out)
+    return _MASCOT_CACHE[key]
+
+
+def mascot_warm_up(w, h):
+    """Shrink every pose and face in the background, so she never stutters."""
+    def work():
+        try:
+            data = _mascot_data()
+            for face in data.FACES:
+                _scaled_face(face, w, h)
+            for pose in data.POSES:
+                _scaled_pose(pose, w, h)
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
 
 
 MASCOT_PHRASES = ["мяу ♪", "хорошая музыка!", "давай волну?", "я тут посижу", "ещё песенку?",
                   "люблю этот плеер", "снег бы…", "не забывай отдыхать", "♪ ♫ ♪", "ты молодец"]
+MASCOT_POSES = ["stand", "peace", "together", "behind", "stand", "phones"]
 
 
 class Mascot:
-    """Lives in the bottom-right corner of the menus: blinks, follows your taps with her eyes,
+    """Lives on the main screen, as big as fits: blinks, follows your taps with her eyes,
+    changes poses by herself (waves, peace sign, headphones, stretches, hands together…),
     sways to music, sneezes, falls asleep when nothing happens, says little things."""
-    ROWS = (MASCOT_H + 2) // 2          # 16 text rows (one spare pixel row for swaying)
 
     def __init__(self):
+        now = time.monotonic()
         self.music = False
-        self.last_poke = time.monotonic()
+        self.last_poke = now
         self.look, self.look_until = 0, 0.0
-        self.mood, self.mood_until = "", 0.0       # happy / sneeze / sneeze-pre
-        self.next_blink = time.monotonic() + 3
-        self.next_event = time.monotonic() + random.uniform(25, 50)
+        self.mood, self.mood_until = "", 0.0       # happy / sneeze-pre / sneeze
+        self.next_blink = now + 3
+        self.next_event = now + random.uniform(25, 50)
+        self.pose, self.pose_until, self.next_pose = "wave", now + 2.2, now + 20
         self.bubble, self.bubble_until = "", 0.0
-        self.drawn = {}                  # row -> the line put() left there when we drew
+        self.drawn = {}
         self.last_frame = None
         self.x0 = self.y0 = 0
+        self.w = self.rows_used = 0
 
     @property
     def on(self):
@@ -1035,45 +1042,44 @@ class Mascot:
     def say(self, text, seconds=3.0):
         self.bubble, self.bubble_until = text, time.monotonic() + seconds
 
+    def set_pose(self, pose, seconds):
+        self.pose, self.pose_until = pose, time.monotonic() + seconds
+
     def poke(self):
-        """Any key or tap: wake up."""
-        if time.monotonic() - self.last_poke > 45:
-            self.mood, self.mood_until = "happy", time.monotonic() + 1.2
+        """Any key or tap: wake up (and wave)."""
+        now = time.monotonic()
+        if now - self.last_poke > 45:
+            self.mood, self.mood_until = "happy", now + 1.5
+            self.set_pose("wave", 2.4)
             self.say("ой, привет!", 2)
-        self.last_poke = time.monotonic()
+        self.last_poke = now
 
     def saw_tap(self, x, y):
         self.poke()
         if self.contains(x, y):
-            self.mood, self.mood_until = "happy", time.monotonic() + 1.5
+            self.mood, self.mood_until = "happy", time.monotonic() + 1.8
+            self.set_pose(random.choice(["peace", "wave"]), 2.4)
             self.say(random.choice(["мяу!", "хи-хи", "щекотно!", "♥"]), 2)
             return True
-        middle = self.x0 + getattr(self, "w", MASCOT_W) // 2
+        middle = self.x0 + self.w // 2
         self.look = -1 if x < middle - 3 else 1 if x > middle + 3 else 0
         self.look_until = time.monotonic() + 3
         return False
 
     def cheer(self, text="♥"):
         self.mood, self.mood_until = "happy", time.monotonic() + 1.5
+        self.set_pose("peace", 2)
         self.say(text, 2)
 
     def contains(self, x, y):
-        return self.x0 <= x < self.x0 + getattr(self, "w", MASCOT_W) and \
-            self.y0 <= y < self.y0 + getattr(self, "rows_used", self.ROWS)
+        return self.x0 <= x < self.x0 + self.w and self.y0 <= y < self.y0 + self.rows_used
 
-    @staticmethod
-    def _small_face(name):
-        """The small sprite's face arguments for a face name."""
-        return {"idle": ("open", 0, "smile"), "look_left": ("open", -1, "smile"),
-                "look_right": ("open", 1, "smile"), "blink": ("blink", 0, "smile"),
-                "happy": ("happy", 0, "open"), "sneeze": ("squint", 0, "open"),
-                "sneeze_pre": ("squint", 0, "o"), "sleep": ("blink", 0, "o")}[name]
-
-    def face_name(self, now):
-        """Which face to show now (also runs her little moods and sayings)."""
-        asleep = now - self.last_poke > 60
+    def state(self, now):
+        """(pose, face) right now; also runs her moods, poses and sayings."""
+        idle = now - self.last_poke
+        asleep = idle > 60
         if self.mood and now > self.mood_until:
-            if self.mood == "sneeze-pre":                 # >_< … then: апчхи!
+            if self.mood == "sneeze-pre":
                 self.mood, self.mood_until = "sneeze", now + 1.0
                 self.say("апчхи!", 1.5)
             else:
@@ -1084,49 +1090,77 @@ class Mascot:
                 self.mood, self.mood_until = "sneeze-pre", now + 0.6
             else:
                 self.say(random.choice(MASCOT_PHRASES + (["❄ снежок!"] if SNOW.on else [])), 3)
+        # poses: her own little life
+        if now > self.pose_until and now > self.next_pose:
+            self.next_pose = now + random.uniform(15, 35)
+            if self.music and random.random() < 0.5:
+                self.set_pose("phones", random.uniform(8, 16))
+            else:
+                self.set_pose(random.choice(MASCOT_POSES), random.uniform(10, 25))
+        if 52 < idle <= 60:
+            pose = "stretch"                              # a big stretch before falling asleep
+        elif asleep:
+            pose = "together"
+        elif now < self.pose_until or self.pose in MASCOT_POSES:
+            pose = self.pose
+        else:
+            pose = "stand"
+        if pose == "wave":
+            pose = "wave_a" if int(now * 3) % 2 else "wave_b"
+        # face
         if asleep:
             if int(now) % 3 == 0 and not self.bubble:
                 self.say("z z z", 1.5)
-            return "sleep"
-        if self.mood == "happy":
-            return "happy"
-        if self.mood == "sneeze":
-            return "sneeze"
-        if self.mood == "sneeze-pre":
-            return "sneeze_pre"
-        if now > self.next_blink:
+            face = "sleep"
+        elif pose == "stretch":
+            face = "yawn"
+        elif self.mood == "happy":
+            face = "happy"
+        elif self.mood == "sneeze":
+            face = "sneeze"
+        elif self.mood == "sneeze-pre":
+            face = "sneeze_pre"
+        elif now > self.next_blink:
             if now > self.next_blink + 0.15:
                 self.next_blink = now + random.uniform(2.5, 6)
-            return "blink"
-        look = self.look if now < self.look_until else 0
-        return {-1: "look_left", 1: "look_right"}.get(look, "idle")
+            face = "blink"
+        elif pose == "phones" and self.music:
+            face = "blink" if int(now * 0.7) % 3 == 0 else "idle"   # enjoying the music
+        else:
+            look = self.look if now < self.look_until else 0
+            face = {-1: "look_left", 1: "look_right"}.get(look, "idle")
+        return pose, face
 
-    def tick(self, top_limit=1):
-        """Draw her (only the rows that changed or that other drawing wiped)."""
+    def tick(self, top_limit=1, text_width=48):
+        """Draw her as big as fits right of the menu (only rows that changed or got wiped)."""
         if not self.on:
             return
         cols, rows = term_size()
         now = time.monotonic()
-        size = mascot_size(cols, rows, top=max(12, top_limit + 2))   # as big and detailed as fits
-        big = size is not None
-        w, h = size if big else (MASCOT_W, MASCOT_H)
+        try:
+            fw, fh = _mascot_data().SIZE
+        except ImportError:
+            return
+        avail_w = cols - text_width
+        avail_rows = rows - 3 - top_limit
+        h = min(fh, avail_rows * 2 - 2)
+        w = h * fw // fh
+        if w > avail_w:
+            w = avail_w
+            h = w * fh // fw
+        h -= h % 2
+        if w < 18 or h < 30:
+            return                                       # not enough room: she hides
+        if (w, h) != getattr(self, "warm", None):
+            self.warm = (w, h)
+            mascot_warm_up(w, h)
         self.w, self.rows_used = w, (h + 2) // 2
-        if not big and (cols < 44 or rows < 30):
-            return
-        self.x0, self.y0 = cols - w, rows - 2 - self.rows_used
-        if self.y0 < top_limit:
-            return
+        self.x0 = cols - w - max(0, (avail_w - w) // 2 - 2)
+        self.y0 = rows - 2 - self.rows_used
+        pose, face = self.state(now)
         sway = 1 if self.music and now - self.last_poke < 60 and int(now * 2.2) % 2 else 0
         blank = b"\0\0\0" * w
-        if big:
-            body = mascot_hd_frame(size, self.face_name(now))
-        else:
-            body = bytearray()
-            for row in _mascot_face(_mascot_base(), *self._small_face(self.face_name(now))):
-                for ch in row:
-                    body += bytes(MASCOT_PALETTE.get(ch) or (0, 0, 0))
-            body = bytes(body)
-        rgb = blank * (1 + sway) + body + blank * (1 - sway)
+        rgb = blank * (1 + sway) + mascot_picture(pose, face, w, h) + blank * (1 - sway)
         lines = rgb_rows(rgb, w, h + 2, "color")
         frame_changed = lines != self.last_frame
         self.last_frame = lines
@@ -3893,7 +3927,7 @@ THUMB_W, THUMB_H = 6, 6        # 6 cells wide x 3 rows tall = a little square pi
 CARD_PIC = 10      # the "now playing" card: a 10 x 5 cell cover
 
 
-def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=None):
+def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=None, mascot=False):
     """Minimal black-and-white list. items = [(label, hint)] or [(label, hint, picture)],
     where picture is a file path or a link to an image (shown in pixels next to the item).
     refresh() (optional) returns fresh (items, subtitle) — called about once a second.
@@ -4024,14 +4058,16 @@ def menu(title, items, selected=0, subtitle="", logo=False, refresh=None, card=N
                 put(5 + i, f"{CSI}{5 + i};3H{line}")
             sys.stdout.flush()
         SNOW.tick()
-        MASCOT.tick(list_top)
-        ev = read_event(0.07 if show_logo or SNOW.on or MASCOT.on else 0.3)
+        if mascot:
+            MASCOT.tick(card_top if card_data else list_top)
+        ev = read_event(0.07 if show_logo or SNOW.on or (mascot and MASCOT.on) else 0.3)
         if ev is None:
             continue
-        MASCOT.poke()
-        if isinstance(ev, tuple) and ev[0] == "tap":
-            if MASCOT.saw_tap(ev[1], ev[2]):
+        if mascot:
+            MASCOT.poke()
+            if isinstance(ev, tuple) and ev[0] == "tap" and MASCOT.on and MASCOT.saw_tap(ev[1], ev[2]):
                 continue                     # she was petted
+        if isinstance(ev, tuple) and ev[0] == "tap":
             button = buttons.hit(ev[1], ev[2])
             if button:
                 ev = button
@@ -4470,7 +4506,8 @@ def main_menu(opts):
                 items, subtitle = build()
                 actions = built["actions"]
                 sel = actions.index(chosen) if chosen in actions else 0   # the same item, even if cards moved it
-                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build, card=now_card)
+                choice = menu("termplay", items, sel, subtitle, logo=True, refresh=build, card=now_card,
+                              mascot=True)
                 if choice is None:
                     return
                 action = "np" if choice == -1 else built["actions"][choice]
