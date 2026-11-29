@@ -1301,7 +1301,9 @@ class MusicPlayer:
         self.src, self.opts, self.audio, self.ctx = src, opts, audio, ctx
         self.title, self.subtitle, self.duration, self.live = title, subtitle, duration, live
         self.station = station
+        self.stream = src.startswith(("http://", "https://")) and not live
         self.art_src = src if cover else art or (station or {}).get("favicon") or None
+        self.art_pending = None
         self.viz = None
         self.paused = False
         self.window = [0.0] * self.WINDOW
@@ -1326,6 +1328,8 @@ class MusicPlayer:
         cmd = ["ffmpeg", "-loglevel", "quiet"]
         if self.position:
             cmd += ["-ss", f"{self.position:.2f}"]
+        if self.stream:
+            cmd += ["-re"]      # the equalizer reads at listening speed: no second full download
         cmd += ["-i", self.src, "-vn", "-ac", "1", "-ar", str(self.RATE), "-f", "s16le", "-"]
         self.viz = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=DEVNULL, stderr=DEVNULL)
         self.audio.start(self.src, self.position)
@@ -1349,25 +1353,47 @@ class MusicPlayer:
         pixels = None
         if side:
             if self.art_src.startswith(("http://", "https://")):
-                deadline = time.monotonic() + 4            # radio logo: wait a moment for it
-                pixels = get_thumb(self.art_src, side, side)
-                while pixels is None and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                    pixels = get_thumb(self.art_src, side, side)
+                pixels = get_thumb(self.art_src, side, side)     # never wait: it appears when loaded
+                if pixels is None:
+                    self.art_pending = (self.art_src, side)
             else:
                 pixels = fetch_picture(self.art_src, side, side)
-            if not pixels:
+            if not pixels and not self.art_pending:
                 self.view.plan(False)
         self.view.set_art(pixels or None)
+        self.draw_header()
+        self.spectrum = Spectrum(28, self.RATE)
+        if not self.live and not self.stream and self.duration and self.wave is None:
+            threading.Thread(target=self._load_wave, daemon=True).start()
+
+    def draw_header(self):
         if self.ctx.get("wave"):
             self.view.draw_static(buttons=[("♥", "like"), ("✕", "dislike")])
         else:
             self.view.draw_static(self.ctx.get("index", ""))
-        self.spectrum = Spectrum(28, self.RATE)
-        if not self.live and self.duration and self.wave is None:
-            threading.Thread(target=self._load_wave, daemon=True).start()
+
+    def check_art(self):
+        """A cover from the internet arrived: show it (the screen kept a place for it)."""
+        if self.art_pending:
+            pixels = get_thumb(*self.art_pending, self.art_pending[1])
+            if pixels is not None:
+                self.art_pending = None
+                if pixels:
+                    self.view.set_art(pixels)
+                    self.draw_header()
 
     def played(self):
+        if self.stream:          # streams: by the clock, corrected by the sound player itself
+            if self.paused:
+                return self.pause_pos
+            now = time.monotonic()
+            if now - getattr(self, "last_sync", 0) > 1.0:
+                self.last_sync = now
+                msg = self.audio._ipc("get_property", "time-pos")
+                pos = (msg or {}).get("data")
+                if isinstance(pos, (int, float)) and pos > 0:
+                    self.clock_start = now - (pos - self.position)
+            return self.position + (now - self.clock_start)
         return self.position + self.frames / self.FPS
 
     def draw(self, levels):
@@ -1436,6 +1462,7 @@ class MusicPlayer:
         elif key == " ":
             self.paused = not self.paused
             if self.paused:
+                self.pause_pos = self.played() if self.stream else 0
                 self.audio.set_pause(True)
                 self.pause_started = time.monotonic()
             elif self.live:     # live radio: reconnect instead of lagging behind
@@ -1490,6 +1517,25 @@ class MusicPlayer:
                     wait_with_keys(frame_time)
                     continue
 
+                if self.stream:
+                    self.check_art()
+                    fd = self.viz.stdout.fileno()
+                    if select.select([fd], [], [], 0)[0]:
+                        data = os.read(fd, 65536)
+                        self.buffer = (self.buffer + data)[-frame_bytes * 4:]
+                    if len(self.buffer) >= frame_bytes:
+                        self.feed(self.buffer[-frame_bytes:])
+                        self.buffer = b""
+                        levels = self.spectrum.update(self.window)
+                    else:
+                        levels = self.spectrum.fall()
+                    self.draw(levels)
+                    ended = (self.audio.kind and not self.audio.alive()) if self.audio.kind else False
+                    if ended or (self.duration and self.played() > self.duration + 1.5):
+                        return "end"
+                    wait_with_keys(frame_time)
+                    continue
+
                 # song file: decode in step with the clock so the wave matches the sound
                 target = int((time.monotonic() - self.clock_start) / frame_time)
                 while self.frames < target - 1:
@@ -1533,20 +1579,34 @@ def play_list(items, opts, make_player, start=0, name=None, more=None, ctx=None)
     order = list(range(n))
     pos = max(0, min(start, n - 1))
     ctx = dict(ctx or {}, repeat="off", shuffle=False)
+    fetching = {"busy": False, "new": []}
     shuffled = False
     errors = 0
     direction = 1
     with fullscreen():
         try:
             while 0 <= pos < n:
-                if more and pos >= n - 3:              # endless: fetch the next songs in time
-                    try:
-                        new = [it for it in more() if it]
-                    except Exception:
-                        new = []
-                    items = list(items) + new
-                    order += list(range(n, len(items)))
-                    n = len(items)
+                if more:                               # endless: the next songs come in the background
+                    if pos >= n - 5 and not fetching["busy"] and not fetching["new"]:
+                        fetching["busy"] = True
+
+                        def fetch():
+                            try:
+                                fetching["new"] = [it for it in more() if it]
+                            except Exception:
+                                fetching["new"] = []
+                            fetching["busy"] = False
+                        threading.Thread(target=fetch, daemon=True).start()
+                    waited = time.monotonic()
+                    while pos >= n - 1 and fetching["busy"] and time.monotonic() - waited < 20:
+                        put(2, " " + DIM + "◎ подбираю следующие песни…")
+                        sys.stdout.flush()
+                        time.sleep(0.2)
+                    if fetching["new"]:
+                        items = list(items) + fetching["new"]
+                        fetching["new"] = []
+                        order += list(range(n, len(items)))
+                        n = len(items)
                 if ctx["shuffle"] != shuffled:          # the shuffle button was pressed
                     current = order[pos]
                     if ctx["shuffle"]:
