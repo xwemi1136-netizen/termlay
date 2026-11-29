@@ -207,7 +207,8 @@ def read_event(timeout):
 KEYMAP = {"q": "q", "Q": "q", "й": "q", " ": " ", "n": "n", "N": "n", "т": "n",
           "p": "p", "P": "p", "з": "p", "+": "+", "=": "+", "-": "-", "_": "-",
           "s": "s", "S": "s", "ы": "s", "f": "f", "F": "f", "а": "f",
-          "r": "r", "R": "r", "к": "r", "/": "search", "l": "lists", "д": "lists"}
+          "r": "r", "R": "r", "к": "r", "/": "search", "l": "lists", "д": "lists",
+          "h": "like", "р": "like", "x": "dislike", "ч": "dislike"}
 
 
 def read_key(timeout):
@@ -1936,6 +1937,8 @@ class SpotifyRemote:
         self.art_wanted = threading.Event()
         self.redraw_static = True
         self.started = False         # set when play() started something new
+        self.wave = None             # «моя волна»: keeps the queue full of new songs
+        self.refilling = False
         self.spectrum_levels = [0.0] * 28
         last = load_json("spotify_last.json", None)
         if isinstance(last, dict) and last.get("item"):
@@ -1984,6 +1987,31 @@ class SpotifyRemote:
                 with self.lock:
                     self.message = f"нет связи со spotify: {e}"
                 next_poll = time.monotonic() + 3
+
+    def refill(self):
+        """Add new wave songs to the end of Spotify's queue."""
+        try:
+            for t in self.wave.spotify_batch(8):
+                self.sp.api("POST", "/me/player/queue", {"uri": t["uri"]})
+        except Exception:
+            pass
+        finally:
+            self.refilling = False
+            self.art_wanted.set()
+
+    def wave_mark(self, liked):
+        with self.lock:
+            item = (self.state or {}).get("item") or {}
+        artist = ((item.get("artists") or [{}])[0]).get("name")
+        if not artist:
+            return
+        if liked:
+            self.wave.like(artist)
+            self.say(f"♥ волна запомнила: {artist}")
+        else:
+            self.wave.ban(artist)
+            self.skip(True)
+            self.say(f"✕ больше не будет: {artist}")
 
     def say(self, text):
         with self.lock:
@@ -2092,6 +2120,11 @@ class SpotifyRemote:
                 upcoming = []
             with self.lock:
                 self.upcoming = [u for u in upcoming if u.get("id") != self.current_id][:5]
+            if self.wave and len(upcoming) < 6 and not self.refilling \
+                    and time.monotonic() - getattr(self, "last_refill", 0) > 45:     # the wave never ends
+                self.refilling = True
+                self.last_refill = time.monotonic()
+                threading.Thread(target=self.refill, daemon=True).start()
             for nxt in self.upcoming[:3]:                           # 3. covers ahead of time
                 if nxt.get("id") and nxt["id"] not in self.art_cache:
                     art = self.fetch_art(nxt, side)
@@ -2163,7 +2196,10 @@ class SpotifyRemote:
             played, duration = self.progress()
             nxt = self.upcoming[0] if self.upcoming else None
         if redraw:
-            v.draw_static(buttons=[("⌕", "search"), ("≡", "lists"), ("⇄", "devices"), ("✦", "m")])
+            if self.wave:
+                v.draw_static(buttons=[("♥", "like"), ("✕", "dislike"), ("⇄", "devices")])
+            else:
+                v.draw_static(buttons=[("⌕", "search"), ("≡", "lists"), ("⇄", "devices"), ("✦", "m")])
         item = (st or {}).get("item") or {}
         playing = bool((st or {}).get("is_playing"))
         if item:
@@ -2341,6 +2377,8 @@ class SpotifyRemote:
         self.layout()
 
     def run(self):
+        if self.wave:
+            self.view.label = "◎ моя волна"
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.art_worker, daemon=True).start()
         self.art_wanted.set()
@@ -2361,8 +2399,10 @@ class SpotifyRemote:
                         self.set_volume(ev[1] * 100)
                     elif ev == "q":
                         break
-                    elif ev == "m":
+                    elif ev == "m" and not self.wave:
                         self.recommendations()
+                    elif ev in ("like", "dislike") and self.wave:
+                        self.wave_mark(ev == "like")
                     elif ev == "search":
                         self.search()
                     elif ev == "devices":
@@ -2636,6 +2676,255 @@ def prewarm_spotify(opts):
                 fetch_picture(min(fitting, key=lambda im: im.get("width") or 640)["url"], side, side)
     except Exception:
         pass
+
+
+def spotify_find(sp, title, artist):
+    """The Spotify song for a title + artist (or None). Returns (item, status code)."""
+    for q in (f'track:"{title}" artist:"{artist}"', f"{title} {artist}"):
+        code, body = sp.api("GET", "/search", {"q": q, "type": "track", "limit": 1})
+        if code != 200:
+            return None, code
+        items = ((body or {}).get("tracks") or {}).get("items") or []
+        if items:
+            return items[0], code
+    return None, 200
+
+
+# ---------- «моя волна»: an endless stream of music picked for you (like Yandex Music's My Wave)
+
+WAVE_CHARACTER = [("love", "♥ любимое", "твои исполнители и похожие на них"),
+                  ("new", "✧ незнакомое", "новые для тебя артисты"),
+                  ("popular", "🔥 популярное", "то, что слушают сейчас")]
+WAVE_MOOD = [("any", "любое"), ("energy", "бодрое"), ("happy", "весёлое"),
+             ("calm", "спокойное"), ("sad", "грустное")]
+WAVE_ACTIVITY = [("any", "любое"), ("work", "работаю"), ("sport", "тренируюсь"), ("sleep", "засыпаю")]
+# words in the names of Deezer's ready-made mixes that fit a mood / an activity
+WAVE_WORDS = {
+    "energy": ("workout", "energy", "rock", "party", "power", "dance"),
+    "happy": ("happy", "party", "pop", "summer", "good", "feel"),
+    "calm": ("chill", "relax", "acoustic", "lounge", "calm", "soft"),
+    "sad": ("sad", "blues", "melanchol", "rain", "heartbreak", "emo"),
+    "work": ("focus", "study", "work", "concentrat", "lofi", "piano"),
+    "sport": ("workout", "running", "fitness", "gym", "sport"),
+    "sleep": ("sleep", "night", "calm", "ambient", "dream"),
+}
+
+
+class Wave:
+    """Picks songs: from your Spotify taste (top artists, recent plays), similar artists,
+    charts and mood mixes (Deezer's open catalogue), never repeating, learning from ♥ and ✕."""
+
+    def __init__(self, sp, settings):
+        self.sp = sp
+        self.cfg = settings.setdefault("wave", {"character": "love", "mood": "any", "activity": "any"})
+        self.profile = load_json("wave_profile.json", {"liked": [], "banned": [], "played": []})
+        self.lock = threading.Lock()
+        self._seeds = None
+        self._mixes = None
+
+    def save(self):
+        self.profile["played"] = self.profile["played"][-400:]
+        try:
+            save_json("wave_profile.json", self.profile)
+        except OSError:
+            pass
+
+    def like(self, artist):
+        if artist and artist not in self.profile["liked"]:
+            self.profile["liked"].append(artist)
+            self.save()
+
+    def ban(self, artist):
+        if artist and artist not in self.profile["banned"]:
+            self.profile["banned"].append(artist)
+            if artist in self.profile["liked"]:
+                self.profile["liked"].remove(artist)
+            self.save()
+
+    def seeds(self):
+        """Artists you love: Spotify's top + recent plays + what you liked in the wave."""
+        if self._seeds is None:
+            names = list(self.profile["liked"])
+            if self.sp:
+                for path, params in (("/me/top/artists", {"limit": 20, "time_range": "short_term"}),
+                                     ("/me/top/artists", {"limit": 20, "time_range": "medium_term"})):
+                    try:
+                        code, body = self.sp.api("GET", path, params)
+                        if code == 200:
+                            names += [a.get("name") for a in (body or {}).get("items") or []]
+                    except Exception:
+                        pass
+                try:
+                    code, body = self.sp.api("GET", "/me/player/recently-played", {"limit": 50})
+                    if code == 200:
+                        for e in (body or {}).get("items") or []:
+                            names += [a.get("name") for a in ((e.get("track") or {}).get("artists") or [])[:1]]
+                except Exception:
+                    pass
+            seen = set()
+            self._seeds = [n for n in names if n and not (n in seen or seen.add(n))
+                           and n not in self.profile["banned"]]
+        return self._seeds
+
+    def mix_tracks(self):
+        """Songs from Deezer's ready-made mixes that fit the chosen mood and activity."""
+        words = WAVE_WORDS.get(self.cfg["mood"], ()) + WAVE_WORDS.get(self.cfg["activity"], ())
+        if not words:
+            return []
+        if self._mixes is None:
+            try:
+                self._mixes = deezer("/radio", {"limit": 200}).get("data") or []
+            except Exception:
+                self._mixes = []
+        fitting = [m for m in self._mixes if any(w in (m.get("title") or "").lower() for w in words)]
+        tracks = []
+        for m in random.sample(fitting, min(3, len(fitting))):
+            try:
+                tracks += deezer(f"/radio/{m['id']}/tracks", {"limit": 40}).get("data") or []
+            except Exception:
+                pass
+        return tracks
+
+    def artist_tops(self, name, n):
+        found = deezer("/search/artist", {"q": name, "limit": 1}).get("data") or []
+        if not found:
+            return [], None
+        return deezer(f"/artist/{found[0]['id']}/top", {"limit": n}).get("data") or [], found[0]
+
+    def candidates(self):
+        """A fresh pile of songs for the chosen character, mood and activity."""
+        character = self.cfg["character"]
+        seeds = self.seeds()
+        pile = []
+        if character == "popular" or not seeds:
+            try:
+                pile += deezer("/chart/0/tracks", {"limit": 60}).get("data") or []
+            except Exception:
+                pass
+        if seeds and character in ("love", "new"):
+            def gather(name):
+                out = []
+                try:
+                    tops, artist = self.artist_tops(name, 6)
+                    if artist is None:
+                        return out
+                    if character == "love":
+                        out += random.sample(tops, min(3, len(tops)))
+                    related = deezer(f"/artist/{artist['id']}/related", {"limit": 12}).get("data") or []
+                    if character == "new":       # only artists you do not listen to yet
+                        related = [r for r in related if r.get("name") not in seeds]
+                    for r in random.sample(related, min(2 if character == "love" else 3, len(related))):
+                        t = deezer(f"/artist/{r['id']}/top", {"limit": 5}).get("data") or []
+                        out += random.sample(t, min(2, len(t)))
+                except Exception:
+                    pass
+                return out
+            picks = random.sample(seeds[:25], min(5, len(seeds[:25])))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                for group in pool.map(gather, picks):
+                    pile += group
+        mix = self.mix_tracks()
+        if mix:        # with a mood or an activity: about half of the wave comes from fitting mixes
+            pile = random.sample(pile, min(len(pile), max(4, len(mix) // 2))) + mix
+        random.shuffle(pile)
+        return pile
+
+    def next_batch(self, n=10):
+        """n new songs that were not played before and are not from banned artists."""
+        out, tries = [], 0
+        with self.lock:
+            while len(out) < n and tries < 3:
+                tries += 1
+                for t in self.candidates():
+                    artist = (t.get("artist") or {}).get("name", "")
+                    key = f"{t.get('title', '')}|{artist}".lower()
+                    if artist in self.profile["banned"] or key in self.profile["played"] \
+                            or any(o["key"] == key for o in out):
+                        continue
+                    if sum(1 for o in out if o["artist"] == artist) >= 2:
+                        continue                      # not too much of one artist in a row
+                    out.append({"key": key, "title": t.get("title", ""), "artist": artist, "deezer": t})
+                    if len(out) >= n:
+                        break
+            self.profile["played"] += [o["key"] for o in out]
+            self.save()
+        return out
+
+    def spotify_batch(self, n=10):
+        """next_batch() found in Spotify (full Spotify songs, ready to play)."""
+        picks = self.next_batch(n + 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            found = list(pool.map(lambda o: spotify_find(self.sp, o["title"], o["artist"]), picks))
+        items = [item for item, _ in found if item and item.get("uri")]
+        if not items and found and found[0][1] != 200:
+            raise RuntimeError(f"spotify не дал искать (ошибка {found[0][1]})")
+        return items[:n]
+
+
+def wave_menu(opts, settings):
+    """The wave's settings (character, mood, activity) and the start button."""
+    sel = 0
+    while True:
+        cfg = settings.setdefault("wave", {"character": "love", "mood": "any", "activity": "any"})
+        character = next(c for c in WAVE_CHARACTER if c[0] == cfg["character"])
+        items = [("▶  запустить волну", "бесконечный поток музыки под тебя"),
+                 ("характер: " + character[1], character[2]),
+                 ("настроение: " + dict(WAVE_MOOD)[cfg["mood"]], " · ".join(n for _, n in WAVE_MOOD)),
+                 ("занятие: " + dict(WAVE_ACTIVITY)[cfg["activity"]], " · ".join(n for _, n in WAVE_ACTIVITY)),
+                 ("↺  забыть вкусы волны", "лайки, дизлайки и историю волны")]
+        choice = menu("◎ моя волна", items, sel, "нажимай на настройки — они переключаются")
+        if choice is None:
+            return
+        sel = choice
+        if choice == 1:
+            keys = [c[0] for c in WAVE_CHARACTER]
+            cfg["character"] = keys[(keys.index(cfg["character"]) + 1) % len(keys)]
+        elif choice == 2:
+            keys = [k for k, _ in WAVE_MOOD]
+            cfg["mood"] = keys[(keys.index(cfg["mood"]) + 1) % len(keys)]
+        elif choice == 3:
+            keys = [k for k, _ in WAVE_ACTIVITY]
+            cfg["activity"] = keys[(keys.index(cfg["activity"]) + 1) % len(keys)]
+        elif choice == 4:
+            save_json("wave_profile.json", {"liked": [], "banned": [], "played": []})
+            show_message("волна всё забыла ✓\nначнём с чистого листа.")
+        save_json("settings.json", settings)
+        if choice == 0:
+            start_wave(opts, settings)
+
+
+def start_wave(opts, settings):
+    sp = get_spotify()
+    if sp.cfg.get("refresh_token") and not spotify_ready(sp):
+        with cooked():
+            print("Для волны Spotify нужно разрешить ещё раз (один раз).\n")
+            sp.login()
+    use_spotify = spotify_ready(sp)
+    wave = Wave(sp if use_spotify else None, settings)
+    show_message("◎ настраиваю волну под тебя…", wait=False)
+    try:
+        if use_spotify:
+            items = wave.spotify_batch(12)
+            if not items:
+                show_message("волна не нашла песен. проверь интернет\nили выбери другой характер.")
+                return
+            remote = SpotifyRemote(sp, opts)
+            remote.wave = wave
+            remote.play(uris=[t["uri"] for t in items], item=items[0])
+            remote.run()
+        else:          # no Spotify: the wave plays 30-second previews
+            picks = [o["deezer"] for o in wave.next_batch(40) if o["deezer"].get("preview")]
+            if not picks:
+                show_message("волна не нашла песен. проверь интернет.")
+                return
+
+            def make(t, audio, ctx):
+                return MusicPlayer(t["preview"], opts, audio, ctx, t.get("title", ""),
+                                   (t.get("artist") or {}).get("name", ""), duration=30.0,
+                                   art=(t.get("album") or {}).get("cover_big"))
+            play_list(picks, opts, make, name=lambda t: t.get("title", ""))
+    except Exception as e:
+        show_message(f"волна не запустилась:\n{e}")
 
 
 def run_spotify(opts):
@@ -3390,7 +3679,8 @@ def main_menu(opts):
     sel = 0
     with fullscreen():
         while True:
-            items = [("●  spotify", "поиск, плейлисты, пульт"),
+            items = [("◎  моя волна", "бесконечная музыка под тебя"),
+                     ("●  spotify", "поиск, плейлисты, пульт"),
                      ("◉  радио", "тысячи станций, жанры, избранное"),
                      ("♫  мои файлы", "музыка и видео из «загрузок»"),
                      ("✦  рекомендации", "похожая музыка на любимого исполнителя"),
@@ -3398,22 +3688,24 @@ def main_menu(opts):
                      ("✕  выход", "до встречи")]
             IMAGE["mode"] = opts.mode
             choice = menu("termplay", items, sel, "spotify · радио · музыка · видео", logo=True)
-            if choice is None or choice == 5:
+            if choice is None or choice == 6:
                 return
             sel = choice
             try:
                 if choice == 0:
-                    run_spotify(opts)
+                    wave_menu(opts, settings)
                 elif choice == 1:
-                    radio_menu(opts, settings)
+                    run_spotify(opts)
                 elif choice == 2:
-                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                    radio_menu(opts, settings)
                 elif choice == 3:
+                    browse(first_existing("~/storage/downloads", "~/Downloads", "~"), opts)
+                elif choice == 4:
                     artist = text_input("✦ рекомендации", "какой исполнитель тебе нравится?")
                     if artist:
                         sp = get_spotify()
                         show_recommendations(opts, artist, sp=sp if sp.cfg.get("refresh_token") else None)
-                elif choice == 4:
+                elif choice == 5:
                     settings_menu(opts, settings)
             except SystemExit as e:        # e.g. Spotify login cancelled: stay in the menu
                 if e.code not in (None, 0):
