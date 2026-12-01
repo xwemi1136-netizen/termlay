@@ -1492,6 +1492,36 @@ class MusicPlayer:
             return self.position + (now - self.clock_start)
         return self.position + self.frames / self.FPS
 
+    SLEEP_STEPS = [0, 15, 30, 60, 90]        # minutes; 0 = off
+
+    def cycle_sleep(self):
+        """⏲ sleep timer: the music stops by itself after 15 / 30 / 60 / 90 minutes."""
+        steps = self.SLEEP_STEPS
+        now_min = self.ctx.get("sleep_min", 0)
+        nxt = steps[(steps.index(now_min) + 1) % len(steps)] if now_min in steps else steps[1]
+        self.ctx["sleep_min"] = nxt
+        self.ctx["sleep_until"] = time.monotonic() + nxt * 60 if nxt else None
+        self.say(f"⏲ музыка остановится через {nxt} мин" if nxt else "⏲ таймер сна выключен")
+
+    def check_sleep(self):
+        """Called in the player loop: when the time is up, pause and say so."""
+        until = self.ctx.get("sleep_until")
+        if until and time.monotonic() >= until:
+            self.ctx["sleep_until"] = None
+            self.ctx["sleep_min"] = 0
+            if not self.paused:
+                self.paused = True
+                self.audio.set_pause(True)
+                self.pause_started = time.monotonic()
+            self.say("⏲ таймер сна: музыка остановлена")
+
+    def sleep_left(self):
+        until = self.ctx.get("sleep_until")
+        if not until:
+            return ""
+        left = max(0, int(until - time.monotonic()))
+        return f"⏲ сон через {left // 60}:{left % 60:02d}"
+
     def draw(self, levels):
         v = self.view
         if self.live and time.monotonic() - self.last_title > 2:
@@ -1514,7 +1544,8 @@ class MusicPlayer:
             v.draw_footer(self.flash[0], flash=True)
         else:
             nxt = self.ctx.get("next")
-            v.draw_footer(f"далее · {nxt}" if nxt else "")
+            sleep = self.sleep_left()
+            v.draw_footer(sleep or (f"далее · {nxt}" if nxt else ""))
         sys.stdout.flush()
         SNOW.tick()
 
@@ -1555,6 +1586,8 @@ class MusicPlayer:
         elif key == "s" and not self.live:
             self.ctx["shuffle"] = not self.ctx.get("shuffle")
             self.say("вперемешку" if self.ctx["shuffle"] else "по порядку")
+        elif key == "t":
+            self.cycle_sleep()
         elif key == " ":
             self.paused = not self.paused
             if self.paused:
@@ -1583,6 +1616,7 @@ class MusicPlayer:
         try:
             while True:
                 ev = read_key(0)
+                self.check_sleep()
                 if isinstance(ev, tuple) and ev[0] == "tap":
                     ev = self.view.hit(ev[1], ev[2]) or " "
                 result = self.handle(ev)
@@ -4025,6 +4059,7 @@ HELP_TEXT = (
     "❚❚        пауза\n"
     "−  +     громкость\n"
     "⟲  ⤮     повтор / вперемешку\n"
+    "⏲        таймер сна (клавиша t): 15 / 30 / 60 / 90 минут\n"
     "☆        станцию в избранное\n\n"
     "в spotify вверху: ⌕ поиск, ≡ плейлисты, ✦ похожее.\n\n"
     "перемотка: нажми на волну под названием,\n"
@@ -4250,6 +4285,63 @@ def _quiet_thread_errors(args):
         pass
 
 
+def doctor():
+    """python termplay.py --doctor: checks the phone or computer and says what to install."""
+    ok_mark, bad_mark, warn_mark = "✓", "✗", "!"
+    results = []
+
+    def check(name, ok, fix="", warn=False):
+        mark = ok_mark if ok else (warn_mark if warn else bad_mark)
+        results.append((mark, name, "" if ok else fix))
+
+    py = sys.version_info
+    check(f"Python {py.major}.{py.minor}", py >= (3, 8), "нужен Python 3.8 или новее: pkg install python")
+    check("ffmpeg (видео и песни)", bool(shutil.which("ffmpeg")), "pkg install ffmpeg")
+    check("ffprobe (чтение файлов)", bool(shutil.which("ffprobe")), "pkg install ffmpeg")
+    check("mpv (звук, перемотка, радио)", bool(shutil.which("mpv")),
+          "pkg install mpv  (без него звук будет через ffplay или не будет совсем)", warn=True)
+    check("клавиатура (termios)", termios is not None, "нужен Linux, Termux или macOS", warn=True)
+    cols, rows = term_size()
+    check(f"размер экрана {cols}×{rows}", cols >= 40 and rows >= 20,
+          "увеличь окно или уменьши шрифт (сведи пальцы)", warn=True)
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        probe_file = os.path.join(CONFIG_DIR, ".write-test")
+        with open(probe_file, "w") as f:
+            f.write("ok")
+        os.remove(probe_file)
+        check("папка настроек пишется", True)
+    except OSError as e:
+        check("папка настроек пишется", False, f"нет доступа к {CONFIG_DIR}: {e}")
+
+    def reachable(url):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=6):
+                return True
+        except Exception:
+            return False
+    check("интернет: радио", reachable("https://de1.api.radio-browser.info/json/stats"),
+          "нет связи с радио: проверь Wi-Fi или мобильный интернет", warn=True)
+    check("интернет: audius", reachable("https://api.audius.co"),
+          "audius не отвечает: проверь интернет (или он временно недоступен)", warn=True)
+    sp = load_json("spotify.json", {})
+    logged = bool(sp.get("refresh_token"))
+    check("spotify: вход выполнен", logged,
+          "не обязательно: зайди в ● spotify в меню, если нужен пульт", warn=True)
+    if logged:
+        needed = set(SPOTIFY_SCOPES.split())
+        check("spotify: все разрешения есть", needed <= set((sp.get("scope") or "").split()),
+              "открой ● spotify в меню: он попросит разрешить доступ ещё раз", warn=True)
+
+    print("termplay — проверка\n")
+    for mark, name, fix in results:
+        print(f" {mark} {name}")
+        if fix and mark != ok_mark:
+            print(f"     → {fix}")
+    bad = sum(1 for m, _, _ in results if m == bad_mark)
+    print("\nВсё нужное есть." if not bad else f"\nНужно исправить: {bad}.")
+
+
 def main():
     threading.excepthook = _quiet_thread_errors
     ap = argparse.ArgumentParser(
@@ -4265,7 +4357,11 @@ def main():
                     help="color (по умолчанию), gray или ascii")
     ap.add_argument("--no-audio", action="store_true", help="без звука")
     ap.add_argument("--width", type=int, help="ограничить ширину (меньше = быстрее)")
+    ap.add_argument("--doctor", action="store_true", help="проверить, всё ли установлено и работает")
     opts = ap.parse_args()
+    if opts.doctor:
+        doctor()
+        return
     opts.mode_default = opts.mode is None
     opts.mode = opts.mode or "color"
     IMAGE["mode"] = opts.mode
